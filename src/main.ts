@@ -29,12 +29,14 @@ interface FrontendBootState {
   isRecallingLast: boolean;
   hasLastArchived: boolean;
   pinned: boolean;
+  draftEpoch?: number;
 }
 
 interface WindowActivatedPayload {
   hasLastArchived: boolean;
   isRecallingLast: boolean;
   pinned: boolean;
+  draftEpoch?: number;
 }
 
 interface ArchiveResponse {
@@ -43,16 +45,19 @@ interface ArchiveResponse {
     | { status: "saved"; file_path: string; filename: string; updated_existing: boolean }
     | { status: "deleted_recalled"; deleted_path: string };
   hasLastArchived: boolean;
+  draftEpoch?: number;
 }
 
 interface DiscardResponse {
   hasLastArchived: boolean;
+  draftEpoch?: number;
 }
 
 interface RecallResponse {
   content: string;
   targetIndex: number;
   filename: string;
+  draftEpoch?: number;
 }
 
 const editor = document.getElementById("editor") as HTMLTextAreaElement;
@@ -71,6 +76,9 @@ let hasLastArchived = false;
 let isPinned = true;
 let isComposing = false;
 let isArchiving = false;
+let pendingArchive: { hideAfter: boolean } | null = null;
+let sessionEpoch = 0;
+let backendDraftEpoch: number | null = null;
 let draftSyncTimer: number | null = null;
 let flashHintTimer: number | null = null;
 
@@ -161,16 +169,30 @@ function updateStatusUi(): void {
   }
 }
 
+function buildSyncDraftPayload(): { content: string; targetIndex: number; epoch?: number } {
+  const payload: { content: string; targetIndex: number; epoch?: number } = {
+    content: editor.value,
+    targetIndex,
+  };
+  if (backendDraftEpoch !== null) {
+    payload.epoch = backendDraftEpoch;
+  }
+  return payload;
+}
+
+function updateBackendDraftEpoch(epoch: number | undefined): void {
+  if (typeof epoch === "number" && (backendDraftEpoch === null || epoch >= backendDraftEpoch)) {
+    backendDraftEpoch = epoch;
+  }
+}
+
 function scheduleDraftSync(): void {
   if (draftSyncTimer !== null) {
     window.clearTimeout(draftSyncTimer);
   }
   draftSyncTimer = window.setTimeout(() => {
     draftSyncTimer = null;
-    void invoke("sync_draft", {
-      content: editor.value,
-      targetIndex,
-    });
+    void invoke("sync_draft", buildSyncDraftPayload());
   }, 600);
 }
 
@@ -182,7 +204,15 @@ function cycleTargetDirectory(): void {
 }
 
 async function performArchive(hideAfter: boolean): Promise<void> {
-  if (isArchiving) return;
+  isComposing = false;
+  if (isArchiving) {
+    if (hideAfter || editor.value.trim().length > 0 || isRecallingLast) {
+      pendingArchive = {
+        hideAfter: (pendingArchive?.hideAfter ?? false) || hideAfter,
+      };
+    }
+    return;
+  }
   isArchiving = true;
   if (draftSyncTimer !== null) {
     window.clearTimeout(draftSyncTimer);
@@ -190,32 +220,72 @@ async function performArchive(hideAfter: boolean): Promise<void> {
   }
   autocomplete.close();
 
+  const submitted = editor.value;
+  const submittedTarget = targetIndex;
+  const wasRecalling = isRecallingLast;
+  const archiveEpoch = ++sessionEpoch;
+
+  // 提交归档即切入全新会话并清空编辑器，确保连打期间的新输入不会被异步回调擦除
+  editor.value = "";
+  isRecallingLast = false;
+  updateStatusUi();
+
+  let archiveSucceeded = false;
   try {
     const res = await invoke<ArchiveResponse>("archive_card", {
-      content: editor.value,
-      targetIndex,
+      content: submitted,
+      targetIndex: submittedTarget,
       hideAfter,
     });
-    editor.value = "";
-    isRecallingLast = false;
+    archiveSucceeded = true;
     hasLastArchived = res.hasLastArchived;
+    updateBackendDraftEpoch(res.draftEpoch);
     updateStatusUi();
+
+    // 若归档耗时期间用户已继续输入，且暂无排队归档接管，立即以新 epoch 补同步草稿
+    if (editor.value.trim().length > 0 && !pendingArchive) {
+      if (draftSyncTimer !== null) {
+        window.clearTimeout(draftSyncTimer);
+        draftSyncTimer = null;
+      }
+      void invoke("sync_draft", buildSyncDraftPayload());
+    }
 
     if (!hideAfter) {
       if (res.outcome.status === "saved") {
         flashStatusHint(`已归档 ${res.outcome.filename}`);
       }
-      editor.focus();
+      if (sessionEpoch === archiveEpoch) {
+        editor.focus();
+      }
     }
   } catch (err) {
+    pendingArchive = null;
+    if (editor.value.trim().length === 0) {
+      editor.value = submitted;
+      editor.setSelectionRange(editor.value.length, editor.value.length);
+    } else if (submitted.trim().length > 0) {
+      editor.value = `${submitted}\n\n${editor.value}`;
+    }
+    isRecallingLast = wasRecalling;
+    updateStatusUi();
+    scheduleDraftSync();
     reportFrontendLog("error", `archive_card IPC failed (hideAfter=${hideAfter}): ${String(err)}`);
     flashStatusHint(`保存失败: ${String(err)}`, 4000);
   } finally {
     isArchiving = false;
+    if (archiveSucceeded && pendingArchive) {
+      const next = pendingArchive;
+      pendingArchive = null;
+      void performArchive(next.hideAfter);
+    }
   }
 }
 
 async function performDiscard(): Promise<void> {
+  isComposing = false;
+  pendingArchive = null;
+  sessionEpoch++;
   if (draftSyncTimer !== null) {
     window.clearTimeout(draftSyncTimer);
     draftSyncTimer = null;
@@ -227,6 +297,7 @@ async function performDiscard(): Promise<void> {
     editor.value = "";
     isRecallingLast = false;
     hasLastArchived = res.hasLastArchived;
+    updateBackendDraftEpoch(res.draftEpoch);
     updateStatusUi();
   } catch (err) {
     reportFrontendLog("error", `discard_draft IPC failed: ${String(err)}`);
@@ -235,9 +306,19 @@ async function performDiscard(): Promise<void> {
 }
 
 async function performRecallLast(): Promise<void> {
+  if (isArchiving) return;
   if (editor.value.trim().length > 0) return;
+  if (draftSyncTimer !== null) {
+    window.clearTimeout(draftSyncTimer);
+    draftSyncTimer = null;
+  }
+  const recallEpoch = sessionEpoch;
   try {
+    // 唤回前强制冲洗草稿同步，防止 600ms 防抖窗口内后端仍保留旧草稿而拒绝唤回
+    await invoke("sync_draft", buildSyncDraftPayload());
+    if (isArchiving || recallEpoch !== sessionEpoch) return;
     const res = await invoke<RecallResponse>("recall_last_card");
+    updateBackendDraftEpoch(res.draftEpoch);
     editor.value = res.content;
     targetIndex = res.targetIndex;
     isRecallingLast = true;
@@ -276,6 +357,10 @@ editor.addEventListener("compositionend", () => {
   void autocomplete.refresh();
 });
 
+editor.addEventListener("blur", () => {
+  isComposing = false;
+});
+
 editor.addEventListener("input", () => {
   updateStatusUi();
   scheduleDraftSync();
@@ -292,7 +377,7 @@ editor.addEventListener("click", () => {
 
 editor.addEventListener("scroll", () => {
   if (autocomplete.isOpen()) {
-    void autocomplete.refresh();
+    autocomplete.reposition();
   }
 });
 
@@ -311,8 +396,12 @@ editor.addEventListener("paste", async (e: ClipboardEvent) => {
 
   if (hasImage && !hasPlainText) {
     e.preventDefault();
+    const pasteEpoch = sessionEpoch;
     try {
       const syntax = await invoke<string | null>("paste_clipboard_image");
+      if (pasteEpoch !== sessionEpoch) {
+        return;
+      }
       if (syntax) {
         const start = editor.selectionStart;
         const end = editor.selectionEnd;
@@ -326,7 +415,9 @@ editor.addEventListener("paste", async (e: ClipboardEvent) => {
       }
     } catch (err) {
       reportFrontendLog("error", `paste_clipboard_image failed: ${String(err)}`);
-      flashStatusHint(`粘贴图片失败: ${String(err)}`, 3500);
+      if (pasteEpoch === sessionEpoch) {
+        flashStatusHint(`粘贴图片失败: ${String(err)}`, 3500);
+      }
     }
   }
 });
@@ -338,12 +429,12 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
 
   // 1. 若双链/标签补全菜单处于打开状态，优先拦截上下选择、确认与局部 Esc
   if (autocomplete.isOpen()) {
-    if (e.key === "ArrowDown") {
+    if (e.key === "ArrowDown" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       autocomplete.moveSelection(1);
       return;
     }
-    if (e.key === "ArrowUp") {
+    if (e.key === "ArrowUp" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       autocomplete.moveSelection(-1);
       return;
@@ -353,7 +444,7 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
       autocomplete.confirmSelection(e.shiftKey);
       return;
     }
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       autocomplete.close();
       return;
@@ -361,21 +452,24 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
   }
 
   // 2. Ctrl+Shift+Enter：连续制卡（保存当前卡片并清空继续写下一张）
-  if (e.ctrlKey && e.shiftKey && e.key === "Enter") {
+  if (e.ctrlKey && e.shiftKey && !e.altKey && e.key === "Enter") {
     e.preventDefault();
     void performArchive(false);
     return;
   }
 
   // 3. Ctrl+Enter 或 Ctrl+S：保存归档并关闭收起
-  if ((e.ctrlKey && !e.shiftKey && e.key === "Enter") || (e.ctrlKey && e.key.toLowerCase() === "s")) {
+  if (
+    (e.ctrlKey && !e.shiftKey && !e.altKey && e.key === "Enter") ||
+    (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s")
+  ) {
     e.preventDefault();
     void performArchive(true);
     return;
   }
 
   // 4. Esc（补全未打开时）：自动保存归档并关闭收起
-  if (e.key === "Escape") {
+  if (e.key === "Escape" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault();
     void performArchive(true);
     return;
@@ -429,6 +523,7 @@ async function bootstrap(): Promise<void> {
   isRecallingLast = boot.isRecallingLast;
   hasLastArchived = boot.hasLastArchived;
   isPinned = boot.pinned;
+  updateBackendDraftEpoch(boot.draftEpoch);
 
   applyUiConfig(boot.config.ui);
   if (boot.draftContent) {
@@ -446,9 +541,11 @@ async function bootstrap(): Promise<void> {
   await invoke("notify_frontend_ready");
 
   await listen<WindowActivatedPayload>("app:window-activated", (ev) => {
+    isComposing = false;
     hasLastArchived = ev.payload.hasLastArchived;
     isRecallingLast = ev.payload.isRecallingLast;
     isPinned = ev.payload.pinned;
+    updateBackendDraftEpoch(ev.payload.draftEpoch);
     updateStatusUi();
     requestAnimationFrame(() => {
       editor.focus();

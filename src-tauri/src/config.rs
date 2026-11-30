@@ -154,9 +154,24 @@ impl Default for UiConfig {
     }
 }
 
+fn strip_windows_drive_prefix(part: &str) -> &str {
+    let bytes = part.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &part[2..]
+    } else {
+        part
+    }
+}
+
+fn is_safe_normal_segment(seg: &str) -> bool {
+    let mut comps = Path::new(seg).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
 fn relative_subpath_segments(raw: &str) -> Vec<&str> {
     let mut segments: Vec<&str> = Vec::new();
-    for part in raw.trim().split(['\\', '/']) {
+    for raw_part in raw.trim().split(['\\', '/']) {
+        let part = strip_windows_drive_prefix(raw_part);
         if part.is_empty() || part == "." {
             continue;
         }
@@ -164,7 +179,9 @@ fn relative_subpath_segments(raw: &str) -> Vec<&str> {
             segments.pop();
             continue;
         }
-        segments.push(part);
+        if is_safe_normal_segment(part) {
+            segments.push(part);
+        }
     }
     segments
 }
@@ -186,6 +203,7 @@ fn is_windows_path_key(key: &str) -> bool {
 /// 避免 TOML 将 `\0` 报非法转义或将 `\b`/`\n`/`\t` 静默解析为控制字符；
 /// 同时完全兼容已双写转义的 `"a\\b"`、单引号字面量 `'a\b'` 与正斜杠 `"a/b"`。
 fn preprocess_toml_windows_paths(raw: &str) -> String {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len + 16);
@@ -395,7 +413,17 @@ impl AppConfig {
         if self.naming.max_slug_chars == 0 {
             self.naming.max_slug_chars = 40;
         }
-        if self.naming.id_format.trim().is_empty() {
+        if self.naming.id_format.trim().is_empty()
+            || chrono::format::StrftimeItems::new(&self.naming.id_format)
+                .any(|item| matches!(item, chrono::format::Item::Error))
+        {
+            if !self.naming.id_format.trim().is_empty() {
+                crate::log_warn!(
+                    "CONFIG",
+                    "Invalid naming.id_format '{}', falling back to '%Y%m%d%H%M%S'",
+                    self.naming.id_format
+                );
+            }
             self.naming.id_format = "%Y%m%d%H%M%S".to_string();
         }
         if self.naming.filename_template.trim().is_empty() {
@@ -421,7 +449,9 @@ impl AppConfig {
         let target = &self.targets[safe_idx];
         let mut full = self.vault_path();
         for seg in relative_subpath_segments(&target.path) {
-            full.push(seg);
+            if is_safe_normal_segment(seg) {
+                full.push(seg);
+            }
         }
         (target, full)
     }
@@ -429,7 +459,9 @@ impl AppConfig {
     pub fn resolve_attachments_dir(&self) -> PathBuf {
         let mut full = self.vault_path();
         for seg in relative_subpath_segments(&self.attachments_dir) {
-            full.push(seg);
+            if is_safe_normal_segment(seg) {
+                full.push(seg);
+            }
         }
         full
     }
@@ -470,8 +502,244 @@ pub fn draft_cache_path() -> PathBuf {
     local_cache_dir().join("draft.json")
 }
 
+fn format_toml_path_value(raw: &str) -> String {
+    if !raw.contains('\'') && !raw.chars().any(|c| c.is_control()) {
+        format!("'{raw}'")
+    } else {
+        toml::Value::String(raw.to_string()).to_string()
+    }
+}
+
+fn extract_trailing_toml_comment(after_eq: &str) -> &str {
+    let trimmed = after_eq.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return "";
+    }
+    let mut end_of_val = 0usize;
+    if bytes[0] == b'"' {
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                end_of_val = i + 1;
+                break;
+            }
+            i += 1;
+        }
+    } else if bytes[0] == b'\'' {
+        if let Some(close) = trimmed[1..].find('\'') {
+            end_of_val = 1 + close + 1;
+        }
+    }
+    if end_of_val > 0 {
+        let rest_trimmed = trimmed[end_of_val..].trim_end_matches(['\r', '\n']);
+        if rest_trimmed.trim_start().starts_with('#') {
+            return rest_trimmed;
+        }
+    }
+    ""
+}
+
+fn update_toml_bracket_depth(line: &str, bracket_depth: &mut usize, multiline_delim: &mut Option<&'static str>) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if let Some(delim) = *multiline_delim {
+            if delim == "\"\"\"" && bytes[i] == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if i + 2 < len && &bytes[i..i + 3] == delim.as_bytes() {
+                *multiline_delim = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'#' => break,
+            b'"' if i + 2 < len && &bytes[i..i + 3] == b"\"\"\"" => {
+                *multiline_delim = Some("\"\"\"");
+                i += 3;
+            }
+            b'\'' if i + 2 < len && &bytes[i..i + 3] == b"'''" => {
+                *multiline_delim = Some("'''");
+                i += 3;
+            }
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'[' => {
+                *bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                *bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn patch_vault_dir_in_toml(raw: &str, new_vault: &Path) -> String {
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let assignment = format!("vault_dir = {}", format_toml_path_value(&new_vault.to_string_lossy()));
+    let preprocessed = preprocess_toml_windows_paths(body);
+
+    let mut pos = 0usize;
+    let mut in_root_table = true;
+    let mut bracket_depth = 0usize;
+    let mut multiline_delim: Option<&'static str> = None;
+
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let pre_lines: Vec<&str> = preprocessed.split_inclusive('\n').collect();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx];
+        let scan_line = pre_lines.get(idx).copied().unwrap_or(line);
+        let line_start = pos;
+        pos += line.len();
+
+        if multiline_delim.is_some() {
+            update_toml_bracket_depth(scan_line, &mut bracket_depth, &mut multiline_delim);
+            idx += 1;
+            continue;
+        }
+
+        let trimmed_start = line.trim_start();
+        if bracket_depth == 0 && trimmed_start.starts_with('[') {
+            in_root_table = false;
+        }
+
+        if in_root_table && bracket_depth == 0 {
+            if let Some(after_key) = trimmed_start.strip_prefix("vault_dir") {
+                if after_key.starts_with(|c: char| c == '=' || c == ' ' || c == '\t') {
+                    if let Some(after_eq) = after_key.trim_start().strip_prefix('=') {
+                        let indent_len = line.len() - trimmed_start.len();
+                        let indent = &line[..indent_len];
+                        let val_trimmed = after_eq.trim_start();
+
+                        // Handle multiline string value for vault_dir if present
+                        if val_trimmed.starts_with("\"\"\"") || val_trimmed.starts_with("'''") {
+                            let delim = if val_trimmed.starts_with("\"\"\"") { "\"\"\"" } else { "'''" };
+                            let mut scan_line = &val_trimmed[3..];
+                            let mut end_pos = pos;
+                            let mut end_line = line;
+                            let mut closed_on_first = false;
+                            // Check if closing delimiter is on the same line
+                            let mut j = 0;
+                            let sb = scan_line.as_bytes();
+                            while j < sb.len() {
+                                if delim == "\"\"\"" && sb[j] == b'\\' && j + 1 < sb.len() {
+                                    j += 2;
+                                    continue;
+                                }
+                                if j + 2 < sb.len() && &sb[j..j + 3] == delim.as_bytes() {
+                                    closed_on_first = true;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            if !closed_on_first {
+                                while idx + 1 < lines.len() {
+                                    idx += 1;
+                                    end_line = lines[idx];
+                                    end_pos += end_line.len();
+                                    scan_line = end_line;
+                                    let eb = scan_line.as_bytes();
+                                    let mut k = 0;
+                                    let mut found = false;
+                                    while k < eb.len() {
+                                        if delim == "\"\"\"" && eb[k] == b'\\' && k + 1 < eb.len() {
+                                            k += 2;
+                                            continue;
+                                        }
+                                        if k + 2 < eb.len() && &eb[k..k + 3] == delim.as_bytes() {
+                                            found = true;
+                                            break;
+                                        }
+                                        k += 1;
+                                    }
+                                    if found {
+                                        break;
+                                    }
+                                }
+                            }
+                            let line_ending = if end_line.ends_with("\r\n") {
+                                "\r\n"
+                            } else if end_line.ends_with('\n') {
+                                "\n"
+                            } else {
+                                ""
+                            };
+                            let mut out = String::with_capacity(body.len() + assignment.len());
+                            out.push_str(&body[..line_start]);
+                            out.push_str(indent);
+                            out.push_str(&assignment);
+                            out.push_str(line_ending);
+                            out.push_str(&body[end_pos..]);
+                            return out;
+                        }
+
+                        let line_ending = if line.ends_with("\r\n") {
+                            "\r\n"
+                        } else if line.ends_with('\n') {
+                            "\n"
+                        } else {
+                            ""
+                        };
+                        let trailing_comment = extract_trailing_toml_comment(after_eq);
+                        let mut out = String::with_capacity(body.len() + assignment.len());
+                        out.push_str(&body[..line_start]);
+                        out.push_str(indent);
+                        out.push_str(&assignment);
+                        out.push_str(trailing_comment);
+                        out.push_str(line_ending);
+                        out.push_str(&body[pos..]);
+                        return out;
+                    }
+                }
+            }
+        }
+
+        update_toml_bracket_depth(scan_line, &mut bracket_depth, &mut multiline_delim);
+        idx += 1;
+    }
+
+    format!("{assignment}{eol}{body}")
+}
+
 pub fn render_commented_config_toml(vault_dir: &Path) -> String {
-    let vault_str = vault_dir.to_string_lossy().replace('\'', "''");
+    let vault_toml = format_toml_path_value(&vault_dir.to_string_lossy());
     format!(
         r#"# ============================================================================
 # ZettelQuick 配置文件（修改并保存本文件后会自动热重载生效）
@@ -479,7 +747,7 @@ pub fn render_commented_config_toml(vault_dir: &Path) -> String {
 # ============================================================================
 
 # 知识库根目录（全库 [[双链]] 与 #标签 索引范围）
-vault_dir = '{vault_str}'
+vault_dir = {vault_toml}
 
 # 可切换的落盘目标子目录（相对 vault_dir，支持多级子目录如 "00. 笔记盒\00-Inbox" 或 "aaa/bbb"；设为空字符串 "" 表示直接存入根目录）
 # 第一项为默认落盘目录，在编辑器内按 Ctrl+Tab 可循环切换
@@ -538,6 +806,7 @@ max_files = 3
 }
 
 pub fn parse_config_str(raw: &str) -> Result<AppConfig, String> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let preprocessed = preprocess_toml_windows_paths(raw);
     toml::from_str::<AppConfig>(&preprocessed)
         .map(AppConfig::normalized)
@@ -549,6 +818,8 @@ pub fn parse_config_str(raw: &str) -> Result<AppConfig, String> {
 pub fn load_or_init_config() -> (AppConfig, bool) {
     let cfg_path = config_file_path();
     crate::log_info!("CONFIG", "Loading configuration from '{}'", cfg_path.display());
+
+    let mut existing_raw_to_patch: Option<String> = None;
 
     if cfg_path.exists() {
         match fs::read_to_string(&cfg_path) {
@@ -577,6 +848,7 @@ pub fn load_or_init_config() -> (AppConfig, bool) {
                         "Existing config '{}' has empty vault_dir -> triggering folder selection",
                         cfg_path.display()
                     );
+                    existing_raw_to_patch = Some(raw);
                 }
                 Err(err) => {
                     // 保留用户已存在的 config.toml 不做覆盖破坏，回退至临时安全配置并在日志记录精准行号错误
@@ -633,7 +905,10 @@ pub fn load_or_init_config() -> (AppConfig, bool) {
             chosen_vault.display()
         );
     }
-    let toml_text = render_commented_config_toml(&chosen_vault);
+    let toml_text = match existing_raw_to_patch {
+        Some(existing_raw) => patch_vault_dir_in_toml(&existing_raw, &chosen_vault),
+        None => render_commented_config_toml(&chosen_vault),
+    };
     match fs::write(&cfg_path, &toml_text) {
         Ok(_) => crate::log_info!(
             "CONFIG",
@@ -798,5 +1073,22 @@ name = "深层目录"
             cfg.resolve_target_dir(1).1,
             PathBuf::from(r"D:\Vault").join("aaa").join("bbb").join("ccc")
         );
+    }
+
+    #[test]
+    fn patch_vault_dir_in_toml_inserts_at_top_when_missing() {
+        let raw = "# user comment\n[hotkey]\ntoggle = \"Ctrl+Alt+Z\"\n";
+        let patched = patch_vault_dir_in_toml(raw, Path::new(r"C:\Users\O'Connor\Vault"));
+        let parsed = parse_config_str(&patched).expect("patched toml must parse");
+        assert_eq!(parsed.vault_path(), PathBuf::from(r"C:\Users\O'Connor\Vault"));
+        assert_eq!(parsed.hotkey.toggle, "Ctrl+Alt+Z");
+        assert!(patched.contains("# user comment"));
+    }
+
+    #[test]
+    fn invalid_id_format_falls_back_in_normalized() {
+        let raw = "vault_dir = 'C:\\Vault'\n[naming]\nid_format = \"%Y%m%d%\"\n";
+        let cfg = parse_config_str(raw).expect("invalid id_format should normalize safely");
+        assert_eq!(cfg.naming.id_format, "%Y%m%d%H%M%S");
     }
 }

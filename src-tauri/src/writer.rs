@@ -1,8 +1,9 @@
 use crate::config::AppConfig;
-use crate::draft::{DraftSession, LastArchivedCard};
+use crate::draft::{compute_content_fingerprint, DraftSession, LastArchivedCard};
 use chrono::{Local, SecondsFormat};
 use serde::Serialize;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -21,9 +22,11 @@ pub enum ArchiveOutcome {
     },
 }
 
-/// 判断是否为 Windows 保留设备名
+/// 判断是否为 Windows 保留设备名（包含带扩展名形式，如 NUL.log）
 fn is_windows_reserved_name(name: &str) -> bool {
-    let upper = name.trim().to_ascii_uppercase();
+    let trimmed = name.trim();
+    let base = trimmed.split('.').next().unwrap_or(trimmed).trim();
+    let upper = base.to_ascii_uppercase();
     matches!(
         upper.as_str(),
         "CON"
@@ -49,6 +52,40 @@ fn is_windows_reserved_name(name: &str) -> bool {
             | "LPT8"
             | "LPT9"
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeFence {
+    ch: char,
+    len: usize,
+}
+
+fn parse_fence_open(line: &str) -> Option<CodeFence> {
+    let trimmed = line.trim_start();
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&c| c == ch).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &trimmed[len..];
+    // Per CommonMark, backtick fence info strings cannot contain backticks
+    // (this prevents single-line inline code like ```npm test``` from opening a multiline fence).
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    Some(CodeFence { ch, len })
+}
+
+fn is_fence_close(line: &str, open: CodeFence) -> bool {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with(open.ch) {
+        return false;
+    }
+    let len = trimmed.chars().take_while(|&c| c == open.ch).count();
+    len >= open.len && trimmed[len..].trim().is_empty()
 }
 
 /// 若文本以用户手动输入的 YAML Frontmatter 开头，返回正文起始字节偏移
@@ -186,16 +223,22 @@ pub fn is_valid_tag_char(c: char) -> bool {
 pub fn extract_slug(content: &str, max_chars: usize) -> String {
     let body = split_leading_frontmatter(content)
         .map(|(_, b)| b)
-        .unwrap_or(content);
+        .unwrap_or_else(|| content.strip_prefix('\u{feff}').unwrap_or(content));
 
-    let mut in_fence = false;
+    let mut fence: Option<CodeFence> = None;
     for raw_line in body.lines() {
         let trimmed_start = raw_line.trim_start();
-        if trimmed_start.starts_with("```") || trimmed_start.starts_with("~~~") {
-            in_fence = !in_fence;
+        if let Some(open) = fence {
+            if is_fence_close(raw_line, open) {
+                fence = None;
+            }
             continue;
         }
-        if in_fence || trimmed_start.is_empty() {
+        if let Some(open) = parse_fence_open(raw_line) {
+            fence = Some(open);
+            continue;
+        }
+        if trimmed_start.is_empty() {
             continue;
         }
 
@@ -270,45 +313,74 @@ pub fn extract_slug(content: &str, max_chars: usize) -> String {
 pub fn extract_inline_tags(content: &str) -> Vec<String> {
     let body = split_leading_frontmatter(content)
         .map(|(_, b)| b)
-        .unwrap_or(content);
+        .unwrap_or_else(|| content.strip_prefix('\u{feff}').unwrap_or(content));
 
     let mut seen = HashSet::new();
     let mut ordered = Vec::new();
-    let mut in_fence = false;
+    let mut fence: Option<CodeFence> = None;
 
     for line in body.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if let Some(open) = fence {
+            if is_fence_close(line, open) {
+                fence = None;
+            }
             continue;
         }
-        if in_fence {
+        if let Some(open) = parse_fence_open(line) {
+            fence = Some(open);
             continue;
         }
 
         let chars: Vec<char> = line.chars().collect();
         let n = chars.len();
         let mut i = 0;
-        let mut in_inline_code = false;
 
         while i < n {
+            // CommonMark inline code span: match closing backtick run of exact same length k
             if chars[i] == '`' {
-                in_inline_code = !in_inline_code;
-                i += 1;
-                continue;
-            }
-            if in_inline_code {
-                i += 1;
+                let mut k = 0;
+                while i + k < n && chars[i + k] == '`' {
+                    k += 1;
+                }
+                let mut j = i + k;
+                let mut close_end = None;
+                while j < n {
+                    if chars[j] == '`' {
+                        let mut m = 0;
+                        while j + m < n && chars[j + m] == '`' {
+                            m += 1;
+                        }
+                        if m == k {
+                            close_end = Some(j + m);
+                            break;
+                        }
+                        j += m;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if let Some(end) = close_end {
+                    i = end;
+                } else {
+                    i += k;
+                }
                 continue;
             }
             // 跳过 [[...]] 双链与嵌入内部（避免将 [[Note#Heading]] 误判为标签）
             if i + 1 < n && chars[i] == '[' && chars[i + 1] == '[' {
-                i += 2;
-                while i + 1 < n && !(chars[i] == ']' && chars[i + 1] == ']') {
-                    i += 1;
+                let mut j = i + 2;
+                let mut close_end = None;
+                while j + 1 < n {
+                    if chars[j] == ']' && chars[j + 1] == ']' {
+                        close_end = Some(j + 2);
+                        break;
+                    }
+                    j += 1;
                 }
-                i += 2;
-                continue;
+                if let Some(end) = close_end {
+                    i = end;
+                    continue;
+                }
             }
 
             let prev_ok = i == 0 || chars[i - 1].is_whitespace();
@@ -404,40 +476,99 @@ pub fn build_markdown_document(
     format!("{}\n{}", fm_lines.join("\n"), final_body)
 }
 
+fn sanitize_filename_stem(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            out.push('-');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// 根据模板生成不含扩展名的文件主名（若无摘要则自动退化为纯时间戳 ID）
 pub fn format_filename_stem(template: &str, id: &str, slug: &str) -> String {
-    if slug.is_empty() {
-        let raw = template.replace("{id}", id).replace("{slug}", "");
-        let trimmed = raw
+    let sanitized_id = sanitize_filename_stem(id);
+    let trimmed_id = sanitized_id
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.'));
+
+    let rendered = if slug.is_empty() {
+        sanitize_filename_stem(&template.replace("{id}", id).replace("{slug}", ""))
             .trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.'))
-            .to_string();
-        if trimmed.is_empty() {
-            id.to_string()
-        } else {
-            trimmed
-        }
+            .to_string()
     } else {
-        let rendered = template.replace("{id}", id).replace("{slug}", slug);
-        let trimmed = rendered
+        sanitize_filename_stem(&template.replace("{id}", id).replace("{slug}", slug))
             .trim_matches(|c: char| c.is_whitespace() || c == '.')
-            .to_string();
-        if trimmed.is_empty() {
-            id.to_string()
-        } else {
-            trimmed
+            .to_string()
+    };
+
+    let stem = if !rendered.is_empty() {
+        rendered
+    } else if !trimmed_id.is_empty() {
+        trimmed_id.to_string()
+    } else {
+        Local::now().format("%Y%m%d%H%M%S").to_string()
+    };
+
+    if is_windows_reserved_name(&stem) {
+        format!("_{stem}")
+    } else {
+        stem
+    }
+}
+
+fn format_card_id(now: chrono::DateTime<chrono::Local>, id_format: &str) -> String {
+    let valid_items = !id_format.trim().is_empty()
+        && !chrono::format::StrftimeItems::new(id_format)
+            .any(|item| matches!(item, chrono::format::Item::Error));
+    let mut buf = String::new();
+    if valid_items && write!(&mut buf, "{}", now.format(id_format)).is_ok() && !buf.trim().is_empty()
+    {
+        return buf;
+    }
+    buf.clear();
+    let _ = write!(&mut buf, "{}", now.format("%Y%m%d%H%M%S"));
+    buf
+}
+
+fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut ca = a.components();
+        let mut cb = b.components();
+        loop {
+            match (ca.next(), cb.next()) {
+                (None, None) => return true,
+                (Some(x), Some(y)) => {
+                    let xs = x.as_os_str().to_string_lossy().to_lowercase();
+                    let ys = y.as_os_str().to_string_lossy().to_lowercase();
+                    if xs != ys {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
         }
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
     }
 }
 
 /// 在目标目录下解析不冲突的 .md 完整路径（ignore_existing 用于原地修订重命名时排除自身）
 fn resolve_unique_md_path(dir: &Path, stem: &str, ignore_existing: Option<&Path>) -> PathBuf {
     let primary = dir.join(format!("{stem}.md"));
-    if !primary.exists() || ignore_existing.is_some_and(|p| p == primary.as_path()) {
+    if !primary.exists() || ignore_existing.is_some_and(|p| paths_equal_platform(p, &primary)) {
         return primary;
     }
     for idx in 1..10_000 {
         let candidate = dir.join(format!("{stem}_{idx}.md"));
-        if !candidate.exists() || ignore_existing.is_some_and(|p| p == candidate.as_path()) {
+        if !candidate.exists()
+            || ignore_existing.is_some_and(|p| paths_equal_platform(p, &candidate))
+        {
             return candidate;
         }
     }
@@ -501,25 +632,58 @@ pub fn archive_session(
         let stem = format_filename_stem(&cfg.naming.filename_template, &recalled.id, &slug);
         let dest_path = resolve_unique_md_path(&target_dir, &stem, Some(&recalled.file_path));
         let full_doc = build_markdown_document(cfg, &recalled.id, &recalled.created, &slug, &content);
+        let disk_fp = compute_content_fingerprint(&full_doc);
 
-        if let Err(e) = fs::write(&dest_path, full_doc.as_bytes()) {
-            crate::log_error!(
-                "WRITER",
-                "Failed updating recalled card '{}': {e}",
-                dest_path.display()
-            );
-            return Err(format!("更新卡片写入失败: {e}"));
-        }
-
+        let same_platform_path = paths_equal_platform(&dest_path, &recalled.file_path);
         let renamed = dest_path != recalled.file_path;
-        if renamed && recalled.file_path.exists() {
-            if let Err(e) = fs::remove_file(&recalled.file_path) {
-                crate::log_warn!(
+
+        if same_platform_path {
+            if recalled.file_path.exists() {
+                if let Err(e) = fs::write(&recalled.file_path, full_doc.as_bytes()) {
+                    crate::log_error!(
+                        "WRITER",
+                        "Failed updating recalled card '{}': {e}",
+                        recalled.file_path.display()
+                    );
+                    return Err(format!("更新卡片写入失败: {e}"));
+                }
+                if renamed {
+                    if let Err(e) = fs::rename(&recalled.file_path, &dest_path) {
+                        crate::log_error!(
+                            "WRITER",
+                            "Failed renaming recalled card '{}' -> '{}': {e}",
+                            recalled.file_path.display(),
+                            dest_path.display()
+                        );
+                        return Err(format!("重命名卡片失败: {e}"));
+                    }
+                }
+            } else if let Err(e) = fs::write(&dest_path, full_doc.as_bytes()) {
+                crate::log_error!(
                     "WRITER",
-                    "Updated card written to '{}', but failed removing old file '{}': {e}",
-                    dest_path.display(),
-                    recalled.file_path.display()
+                    "Failed updating recalled card '{}': {e}",
+                    dest_path.display()
                 );
+                return Err(format!("更新卡片写入失败: {e}"));
+            }
+        } else {
+            if let Err(e) = fs::write(&dest_path, full_doc.as_bytes()) {
+                crate::log_error!(
+                    "WRITER",
+                    "Failed updating recalled card '{}': {e}",
+                    dest_path.display()
+                );
+                return Err(format!("更新卡片写入失败: {e}"));
+            }
+            if recalled.file_path.exists() {
+                if let Err(e) = fs::remove_file(&recalled.file_path) {
+                    crate::log_warn!(
+                        "WRITER",
+                        "Updated card written to '{}', but failed removing old file '{}': {e}",
+                        dest_path.display(),
+                        recalled.file_path.display()
+                    );
+                }
             }
         }
 
@@ -546,6 +710,7 @@ pub fn archive_session(
             created: recalled.created,
             raw_body: content,
             target_index: safe_target_idx,
+            disk_fingerprint: Some(disk_fp),
         }));
 
         return Ok(ArchiveOutcome::Saved {
@@ -573,13 +738,14 @@ pub fn archive_session(
     }
 
     let now = Local::now();
-    let id = now.format(&cfg.naming.id_format).to_string();
+    let id = format_card_id(now, &cfg.naming.id_format);
     let created = now.to_rfc3339_opts(SecondsFormat::Secs, false);
     let slug = extract_slug(&content, cfg.naming.max_slug_chars);
     let inline_tag_count = extract_inline_tags(&content).len();
     let stem = format_filename_stem(&cfg.naming.filename_template, &id, &slug);
     let dest_path = resolve_unique_md_path(&target_dir, &stem, None);
     let full_doc = build_markdown_document(cfg, &id, &created, &slug, &content);
+    let disk_fp = compute_content_fingerprint(&full_doc);
 
     if let Err(e) = fs::write(&dest_path, full_doc.as_bytes()) {
         crate::log_error!(
@@ -611,6 +777,7 @@ pub fn archive_session(
         created,
         raw_body: content,
         target_index: safe_target_idx,
+        disk_fingerprint: Some(disk_fp),
     }));
 
     Ok(ArchiveOutcome::Saved {
@@ -823,5 +990,22 @@ targets = [
         assert_eq!(path2.parent().unwrap(), tmp.join("aaa").join("bbb"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reserved_device_name_with_extension_and_illegal_id_chars_sanitized() {
+        assert_eq!(extract_slug("NUL.log", 40), "_NUL.log");
+        assert_eq!(format_filename_stem("{slug}", "123", "con.txt"), "_con.txt");
+        assert_eq!(
+            format_filename_stem("{id}-{slug}", "12:30:00", "Hello"),
+            "12-30-00-Hello"
+        );
+    }
+
+    #[test]
+    fn single_line_triple_backtick_does_not_open_fence() {
+        let content = "```npm test``` 用于运行测试\n\n后续标签 #核心测试\n";
+        assert_eq!(extract_inline_tags(content), vec!["核心测试".to_string()]);
+        assert_eq!(extract_slug(content, 40), "npm test 用于运行测试");
     }
 }

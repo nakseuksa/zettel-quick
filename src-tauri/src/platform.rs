@@ -39,6 +39,28 @@ pub fn apply_window_chrome(window: &WebviewWindow) {
 #[cfg(not(windows))]
 pub fn apply_window_chrome(_window: &WebviewWindow) {}
 
+/// 计算指定显示器工作区内的物理尺寸与水平居中、垂直偏上 22% 目标坐标
+fn compute_centered_monitor_rect(
+    area_x: i32,
+    area_y: i32,
+    area_w: i32,
+    area_h: i32,
+    scale: f64,
+    logical_w: u32,
+    logical_h: u32,
+) -> (i32, i32, u32, u32) {
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let phys_w = ((logical_w as f64) * safe_scale).round().max(1.0) as u32;
+    let phys_h = ((logical_h as f64) * safe_scale).round().max(1.0) as u32;
+    let target_x = area_x + ((area_w - phys_w as i32) / 2).max(0);
+    let target_y = area_y + (((area_h - phys_h as i32).max(0) as f64) * 0.22).round() as i32;
+    (target_x, target_y, phys_w, phys_h)
+}
+
 /// 将窗口定位到当前鼠标指针所在显示器的水平居中、垂直偏上 22% 位置
 pub fn position_on_cursor_monitor(window: &WebviewWindow, logical_w: u32, logical_h: u32) {
     let cursor_opt = window.cursor_position().ok();
@@ -65,21 +87,24 @@ pub fn position_on_cursor_monitor(window: &WebviewWindow, logical_w: u32, logica
     };
 
     let scale = monitor.scale_factor();
-    let phys_w = ((logical_w as f64) * scale).round() as u32;
-    let phys_h = ((logical_h as f64) * scale).round() as u32;
+    let work_area = monitor.work_area();
+    let (target_x, target_y, phys_w, phys_h) = compute_centered_monitor_rect(
+        work_area.position.x,
+        work_area.position.y,
+        work_area.size.width as i32,
+        work_area.size.height as i32,
+        scale,
+        logical_w,
+        logical_h,
+    );
+
+    // 混合 DPI 多屏顺序：先将窗口移入目标显示器使其完成 WM_DPICHANGED 切换，再施加目标物理尺寸并二次精确居中，避免先改尺寸再跨屏被二次缩放覆盖
+    if let Err(e) = window.set_position(PhysicalPosition::new(target_x, target_y)) {
+        crate::log_warn!("WINDOW", "initial set_position({target_x}, {target_y}) failed: {e}");
+    }
     if let Err(e) = window.set_size(PhysicalSize::new(phys_w, phys_h)) {
         crate::log_warn!("WINDOW", "set_size({phys_w}x{phys_h}) failed: {e}");
     }
-
-    let work_area = monitor.work_area();
-    let area_x = work_area.position.x;
-    let area_y = work_area.position.y;
-    let area_w = work_area.size.width as i32;
-    let area_h = work_area.size.height as i32;
-
-    let target_x = area_x + ((area_w - phys_w as i32) / 2).max(0);
-    let target_y = area_y + (((area_h - phys_h as i32).max(0) as f64) * 0.22).round() as i32;
-
     if let Err(e) = window.set_position(PhysicalPosition::new(target_x, target_y)) {
         crate::log_warn!("WINDOW", "set_position({target_x}, {target_y}) failed: {e}");
     }
@@ -91,27 +116,85 @@ pub fn position_on_cursor_monitor(window: &WebviewWindow, logical_w: u32, logica
     );
 }
 
+/// 热重载尺寸配置且窗口当前可见时，按所在显示器缩放比同步窗口物理尺寸
+pub fn resize_window_on_current_monitor(window: &WebviewWindow, logical_w: u32, logical_h: u32) {
+    let scale = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let phys_w = ((logical_w as f64) * safe_scale).round().max(1.0) as u32;
+    let phys_h = ((logical_h as f64) * safe_scale).round().max(1.0) as u32;
+    if let Err(e) = window.set_size(PhysicalSize::new(phys_w, phys_h)) {
+        crate::log_warn!("WINDOW", "resize set_size({phys_w}x{phys_h}) failed: {e}");
+    }
+}
+
+fn is_ignored_shell_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+    )
+}
+
+#[cfg(windows)]
+unsafe fn window_class_name(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut buf = [0u16; 256];
+    let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len > 0 {
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    } else {
+        None
+    }
+}
+
 /// 强制将窗口固定在所有普通窗口最外层（HWND_TOPMOST）并赋予内部 WebView2 键盘输入焦点
 pub fn show_topmost_and_force_focus(window: &WebviewWindow) {
+    show_and_force_focus(window, true);
+}
+
+/// 显示窗口并赋予内部 WebView2 键盘输入焦点；`topmost` 控制是否固定为 HWND_TOPMOST
+pub fn show_and_force_focus(window: &WebviewWindow, topmost: bool) {
     let _ = window.show();
     let _ = window.unminimize();
-    let _ = window.set_always_on_top(true);
+    let _ = window.set_always_on_top(topmost);
 
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
-            SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-            SW_SHOW,
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
+            IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP, HWND_TOPMOST,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
         };
 
         let target_hwnd = hwnd.0 as HWND;
         unsafe {
             let fg_hwnd = GetForegroundWindow();
-            if !fg_hwnd.is_null() && fg_hwnd != target_hwnd {
-                LAST_EXTERNAL_HWND.store(fg_hwnd as isize, Ordering::Relaxed);
+            if !fg_hwnd.is_null()
+                && fg_hwnd != target_hwnd
+                && IsWindow(fg_hwnd) != 0
+                && IsWindowVisible(fg_hwnd) != 0
+                && IsIconic(fg_hwnd) == 0
+            {
+                let class_ok = window_class_name(fg_hwnd)
+                    .map(|cls| !is_ignored_shell_window_class(&cls))
+                    .unwrap_or(true);
+                if class_ok {
+                    LAST_EXTERNAL_HWND.store(fg_hwnd as isize, Ordering::Relaxed);
+                }
             }
 
             let fg_thread = if !fg_hwnd.is_null() {
@@ -119,17 +202,21 @@ pub fn show_topmost_and_force_focus(window: &WebviewWindow) {
             } else {
                 0
             };
-            let cur_thread = GetCurrentThreadId();
-            let attached = if fg_thread != 0 && fg_thread != cur_thread {
-                AttachThreadInput(fg_thread, cur_thread, 1) != 0
+            let mut target_thread = GetWindowThreadProcessId(target_hwnd, std::ptr::null_mut());
+            if target_thread == 0 {
+                target_thread = GetCurrentThreadId();
+            }
+            let attached = if fg_thread != 0 && fg_thread != target_thread {
+                AttachThreadInput(fg_thread, target_thread, 1) != 0
             } else {
                 false
             };
 
             ShowWindow(target_hwnd, SW_SHOW);
+            let z_order_hwnd = if topmost { HWND_TOPMOST } else { HWND_TOP };
             let _ = SetWindowPos(
                 target_hwnd,
-                HWND_TOPMOST,
+                z_order_hwnd,
                 0,
                 0,
                 0,
@@ -140,7 +227,7 @@ pub fn show_topmost_and_force_focus(window: &WebviewWindow) {
             let _ = SetForegroundWindow(target_hwnd);
 
             if attached {
-                let _ = AttachThreadInput(fg_thread, cur_thread, 0);
+                let _ = AttachThreadInput(fg_thread, target_thread, 0);
             }
         }
     }
@@ -183,7 +270,7 @@ pub fn send_window_to_back(window: &WebviewWindow) {
     if let Ok(hwnd) = window.hwnd() {
         use windows_sys::Win32::Foundation::{HWND, POINT};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetAncestor, GetCursorPos, IsWindow, IsWindowVisible, SetForegroundWindow,
+            GetAncestor, GetCursorPos, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
             SetWindowPos, WindowFromPoint, GA_ROOT, HWND_BOTTOM, HWND_NOTOPMOST, SWP_NOACTIVATE,
             SWP_NOMOVE, SWP_NOSIZE,
         };
@@ -210,7 +297,7 @@ pub fn send_window_to_back(window: &WebviewWindow) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
 
-            // 将键盘焦点交还给呼出前的外部活动窗口（若已关闭则尝试激活鼠标下方的顶层窗口）
+            // 将键盘焦点交还给呼出前的外部活动窗口（若已关闭或最小化则尝试激活鼠标下方的顶层窗口）
             let prev_raw = LAST_EXTERNAL_HWND.load(Ordering::Relaxed);
             let mut restored_focus = false;
             if prev_raw != 0 {
@@ -218,6 +305,7 @@ pub fn send_window_to_back(window: &WebviewWindow) {
                 if prev_hwnd != target_hwnd
                     && IsWindow(prev_hwnd) != 0
                     && IsWindowVisible(prev_hwnd) != 0
+                    && IsIconic(prev_hwnd) == 0
                 {
                     restored_focus = SetForegroundWindow(prev_hwnd) != 0;
                 }
@@ -229,8 +317,18 @@ pub fn send_window_to_back(window: &WebviewWindow) {
                     let under_cursor = WindowFromPoint(pt);
                     if !under_cursor.is_null() {
                         let root_hwnd = GetAncestor(under_cursor, GA_ROOT);
-                        if !root_hwnd.is_null() && root_hwnd != target_hwnd {
-                            let _ = SetForegroundWindow(root_hwnd);
+                        if !root_hwnd.is_null()
+                            && root_hwnd != target_hwnd
+                            && IsWindow(root_hwnd) != 0
+                            && IsWindowVisible(root_hwnd) != 0
+                            && IsIconic(root_hwnd) == 0
+                        {
+                            let class_ok = window_class_name(root_hwnd)
+                                .map(|cls| !is_ignored_shell_window_class(&cls))
+                                .unwrap_or(true);
+                            if class_ok {
+                                let _ = SetForegroundWindow(root_hwnd);
+                            }
                         }
                     }
                 }
@@ -329,28 +427,91 @@ pub fn heal_autostart_path_if_enabled() {
 #[cfg(not(windows))]
 pub fn heal_autostart_path_if_enabled() {}
 
+#[cfg(windows)]
+fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
 /// 使用 Windows 资源管理器或系统默认关联程序打开指定目录或文件
 pub fn open_in_os(path: &Path) {
     crate::log_info!("PLATFORM", "Opening path in OS shell: '{}'", path.display());
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let spawn_res = if path.is_dir() {
-            Command::new("explorer").arg(path).spawn()
+        if path.is_dir() {
+            if let Err(e) = Command::new("explorer").arg(path).spawn() {
+                crate::log_error!(
+                    "PLATFORM",
+                    "Failed opening directory '{}' in explorer: {e}",
+                    path.display()
+                );
+            }
         } else {
-            Command::new("cmd")
-                .args(["/C", "start", "", &path.to_string_lossy()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-        };
-        if let Err(e) = spawn_res {
-            crate::log_error!(
-                "PLATFORM",
-                "Failed opening path '{}' in OS shell: {e}",
-                path.display()
-            );
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            let wide_op = to_wide_null(std::ffi::OsStr::new("open"));
+            let wide_path = to_wide_null(path.as_os_str());
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    wide_op.as_ptr(),
+                    wide_path.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if (result as isize) <= 32 {
+                crate::log_error!(
+                    "PLATFORM",
+                    "ShellExecuteW failed for '{}' (code={})",
+                    path.display(),
+                    result as isize
+                );
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_centered_monitor_rect_handles_mixed_dpi_and_negative_origin() {
+        // 1.0x 主屏 (0, 0, 1920x1040)
+        let (x1, y1, w1, h1) = compute_centered_monitor_rect(0, 0, 1920, 1040, 1.0, 640, 360);
+        assert_eq!((w1, h1), (640, 360));
+        assert_eq!(x1, 640);
+        assert_eq!(y1, 150); // ((1040 - 360) * 0.22).round() = 150
+
+        // 1.5x 副屏位于左侧负坐标 (-2560, 0, 2560x1400)
+        let (x2, y2, w2, h2) = compute_centered_monitor_rect(-2560, 0, 2560, 1400, 1.5, 640, 360);
+        assert_eq!((w2, h2), (960, 540));
+        assert_eq!(x2, -2560 + (2560 - 960) / 2);
+        assert_eq!(y2, (((1400 - 540) as f64) * 0.22).round() as i32);
+    }
+
+    #[test]
+    fn ignored_shell_window_classes_filter_taskbar_and_tray() {
+        assert!(is_ignored_shell_window_class("Shell_TrayWnd"));
+        assert!(is_ignored_shell_window_class("Shell_SecondaryTrayWnd"));
+        assert!(is_ignored_shell_window_class("NotifyIconOverflowWindow"));
+        assert!(is_ignored_shell_window_class(
+            "TopLevelWindowForOverflowXamlIsland"
+        ));
+        assert!(!is_ignored_shell_window_class("Notepad"));
+        assert!(!is_ignored_shell_window_class("Chrome_WidgetWin_1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn to_wide_null_preserves_metacharacters_without_shell_quoting() {
+        let path = Path::new(r"D:\Notes&Tools\%APPDATA%\卡片 config.toml");
+        let wide = to_wide_null(path.as_os_str());
+        assert_eq!(wide.last().copied(), Some(0));
+        let decoded = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+        assert_eq!(decoded, r"D:\Notes&Tools\%APPDATA%\卡片 config.toml");
     }
 }

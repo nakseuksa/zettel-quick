@@ -23,11 +23,23 @@ type CandidateItem =
 const VALID_TAG_CHAR_RE = /^[\p{L}\p{N}_\-/]$/u;
 
 /**
- * 检测光标前是否处于未闭合的 `[[双链` 或 `#标签` 输入上下文中
+ * 检测光标前是否处于未闭合的 `[[双链` 或 `#标签` 输入上下文中；
+ * 若光标位于已有 `[[...]]` 或 `#tag` 词元中间，向右扫描至完整词元边界。
  */
-export function detectTrigger(text: string, cursor: number): TriggerContext | null {
+export function detectTrigger(
+  text: string,
+  cursor: number,
+  selectionEnd = cursor
+): TriggerContext | null {
+  if (cursor !== selectionEnd) {
+    return null;
+  }
+
   const lineStart = text.lastIndexOf("\n", Math.max(0, cursor - 1)) + 1;
+  const lineEndIdx = text.indexOf("\n", cursor);
+  const lineEnd = lineEndIdx === -1 ? text.length : lineEndIdx;
   const beforeInLine = text.slice(lineStart, cursor);
+  const afterInLine = text.slice(cursor, lineEnd);
 
   // 1. 优先检测双链触发 `[[`（排除图片嵌入 `![[`）
   const openBracketIdx = beforeInLine.lastIndexOf("[[");
@@ -36,10 +48,23 @@ export function detectTrigger(text: string, cursor: number): TriggerContext | nu
     const between = beforeInLine.slice(openBracketIdx + 2);
     if (!isEmbed && !between.includes("]]") && !between.includes("|")) {
       const absStart = lineStart + openBracketIdx;
+      const closeIdx = afterInLine.indexOf("]]");
+      const nextOpenIdx = afterInLine.indexOf("[[");
+      let replaceEnd = cursor;
+      if (closeIdx !== -1 && (nextOpenIdx === -1 || closeIdx < nextOpenIdx)) {
+        // 光标位于已有 `[[...]]` 词元中间，扩展替换范围至闭合 `]]` 之后
+        replaceEnd = cursor + closeIdx + 2;
+      } else {
+        // 未闭合 `[[query`：向右侧消费至紧邻空白或下一个 `[[`
+        const limit = nextOpenIdx === -1 ? lineEnd : cursor + nextOpenIdx;
+        while (replaceEnd < limit && !/\s/.test(text[replaceEnd])) {
+          replaceEnd++;
+        }
+      }
       return {
         kind: "card",
         replaceStart: absStart,
-        replaceEnd: cursor,
+        replaceEnd,
         query: between,
       };
     }
@@ -54,10 +79,14 @@ export function detectTrigger(text: string, cursor: number): TriggerContext | nu
     const prevOk = i === 0 || /\s/.test(beforeInLine[i - 1]);
     if (prevOk) {
       const query = beforeInLine.slice(i + 1);
+      let replaceEnd = cursor;
+      while (replaceEnd < lineEnd && VALID_TAG_CHAR_RE.test(text[replaceEnd])) {
+        replaceEnd++;
+      }
       return {
         kind: "tag",
         replaceStart: lineStart + i,
-        replaceEnd: cursor,
+        replaceEnd,
         query,
       };
     }
@@ -86,6 +115,7 @@ export class AutocompleteController {
   }
 
   public close(): void {
+    this.requestSeq++;
     this.activeTrigger = null;
     this.items = [];
     this.selectedIndex = 0;
@@ -93,14 +123,17 @@ export class AutocompleteController {
     this.popup.innerHTML = "";
   }
 
-  public async refresh(): Promise<void> {
-    const cursor = this.textarea.selectionStart;
-    if (cursor !== this.textarea.selectionEnd) {
-      this.close();
-      return;
-    }
+  public reposition(): void {
+    if (!this.isOpen() || !this.activeTrigger) return;
+    this.positionNearCaret(this.activeTrigger.replaceStart);
+  }
 
-    const trigger = detectTrigger(this.textarea.value, cursor);
+  public async refresh(): Promise<void> {
+    const trigger = detectTrigger(
+      this.textarea.value,
+      this.textarea.selectionStart,
+      this.textarea.selectionEnd
+    );
     if (!trigger) {
       this.close();
       return;
@@ -124,16 +157,32 @@ export class AutocompleteController {
         this.items = tags.map((data) => ({ kind: "tag", data }));
       }
 
+      const latestTrigger = detectTrigger(
+        this.textarea.value,
+        this.textarea.selectionStart,
+        this.textarea.selectionEnd
+      );
+      if (
+        !latestTrigger ||
+        latestTrigger.kind !== trigger.kind ||
+        latestTrigger.replaceStart !== trigger.replaceStart ||
+        latestTrigger.query !== trigger.query
+      ) {
+        this.close();
+        return;
+      }
+
       if (this.items.length === 0) {
         this.close();
         return;
       }
 
-      this.activeTrigger = trigger;
+      this.activeTrigger = latestTrigger;
       this.selectedIndex = 0;
       this.render();
-      this.positionNearCaret(trigger.replaceStart);
+      this.positionNearCaret(latestTrigger.replaceStart);
     } catch (err) {
+      if (seq !== this.requestSeq) return;
       void invoke("log_frontend_event", {
         level: "warn",
         scope: "AUTOCOMPLETE",
@@ -168,12 +217,16 @@ export class AutocompleteController {
       } else {
         insertion = `[[${stem}]]`;
       }
-      // 若光标右侧已有闭合 `]]` 则一并吞并，防止重复产生 `]]]]`
-      if (val.slice(replaceEnd, replaceEnd + 2) === "]]") {
+      // 若 replaceEnd 尚未包含右侧紧邻的闭合 `]]`，一并吞并避免产生 `]]]]`
+      if (val.slice(replaceEnd - 2, replaceEnd) !== "]]" && val.slice(replaceEnd, replaceEnd + 2) === "]]") {
         extraConsume = 2;
       }
     } else {
       insertion = `#${chosen.data.tag} `;
+      // 若标签尾部紧接单个空格，避免插入后产生双空格
+      if (val[replaceEnd] === " ") {
+        extraConsume = 1;
+      }
     }
 
     const nextValue = val.slice(0, replaceStart) + insertion + val.slice(replaceEnd + extraConsume);
@@ -250,18 +303,25 @@ export class AutocompleteController {
     const caret = getTextareaCaretCoordinates(this.textarea, anchorPos);
     const containerW = container.clientWidth;
     const containerH = container.clientHeight;
-    const popupW = this.popup.offsetWidth || 280;
+    const maxPopupW = Math.max(120, containerW - 16);
+    this.popup.style.maxWidth = `${maxPopupW}px`;
+
+    const effectiveW = Math.min(this.popup.offsetWidth || 280, maxPopupW);
     const popupH = this.popup.offsetHeight || 160;
 
-    let left = Math.max(8, Math.min(caret.left, containerW - popupW - 8));
+    const left = Math.max(8, Math.min(caret.left, Math.max(8, containerW - effectiveW - 8)));
     let top = caret.top + caret.lineHeight + 4;
 
-    // 当光标靠近窗口底部空间不足时，智能向上翻转弹出，避免超出 640x360 悬浮卡片边界
+    // 当光标靠近窗口底部空间不足时，智能向上翻转弹出，避免超出悬浮卡片边界
     if (top + popupH > containerH - 6 && caret.top - popupH - 4 >= 4) {
       top = caret.top - popupH - 4;
     } else if (top + popupH > containerH - 4) {
       top = Math.max(4, containerH - popupH - 4);
     }
+
+    // 当光标锚点向上滚出可视区时钳位至顶部安全边界，避免浮层飞出视口产生负坐标
+    const maxTop = Math.max(4, containerH - popupH - 4);
+    top = Math.max(4, Math.min(top, maxTop));
 
     this.popup.style.left = `${Math.round(left)}px`;
     this.popup.style.top = `${Math.round(top)}px`;

@@ -14,11 +14,12 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use writer::{archive_session, paste_clipboard_image_to_vault, ArchiveOutcome};
 
@@ -27,7 +28,95 @@ pub struct AppState {
     pub draft: Mutex<DraftSession>,
     pub indexer: VaultIndexer,
     pub pinned: AtomicBool,
+    pub draft_epoch: AtomicU64,
     pub config_watcher: Mutex<Option<RecommendedWatcher>>,
+    pub tray_hotkey_updater: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>,
+}
+
+impl AppState {
+    pub fn new(initial_cfg: AppConfig, draft: DraftSession, indexer: VaultIndexer) -> Self {
+        let initial_pinned = initial_cfg.ui.always_on_top_default;
+        Self {
+            config: RwLock::new(initial_cfg),
+            draft: Mutex::new(draft),
+            indexer,
+            pinned: AtomicBool::new(initial_pinned),
+            draft_epoch: AtomicU64::new(0),
+            config_watcher: Mutex::new(None),
+            tray_hotkey_updater: Mutex::new(None),
+        }
+    }
+
+    /// 同步前端草稿；若携带旧 `epoch` 则丢弃过期同步以防止覆盖已完成归档/丢弃/唤回后的新会话
+    pub fn sync_draft_with_epoch(
+        &self,
+        content: String,
+        target_index: usize,
+        epoch: Option<u64>,
+    ) -> bool {
+        let mut draft = self.draft.lock();
+        let current_epoch = self.draft_epoch.load(Ordering::Acquire);
+        if let Some(req_epoch) = epoch {
+            if req_epoch != current_epoch {
+                log_debug!(
+                    "DRAFT",
+                    "Dropped stale sync_draft (req_epoch={req_epoch}, current_epoch={current_epoch})"
+                );
+                return false;
+            }
+        }
+        draft.update_content(content, target_index);
+        true
+    }
+
+    /// 单锁执行归档（消除读取 prev_recalled_path 与写入之间的 TOCTOU），释放锁后再同步更新索引
+    pub fn archive_card_inner(
+        &self,
+        content: String,
+        target_index: usize,
+    ) -> Result<(ArchiveOutcome, bool, u64), String> {
+        let cfg = self.config.read().clone();
+        let (prev_recalled_path, outcome, has_last_archived, next_epoch) = {
+            let mut draft = self.draft.lock();
+            let prev_recalled = draft.active_recall.as_ref().map(|r| r.file_path.clone());
+            let res = archive_session(&cfg, &mut draft, content, target_index)?;
+            let epoch = self.draft_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            (prev_recalled, res, draft.last_archived.is_some(), epoch)
+        };
+
+        // 同步增量索引，确保新落盘或改名的卡片 0ms 可在下一张卡 [[ 补全中检索到
+        match &outcome {
+            ArchiveOutcome::Saved { file_path, .. } => {
+                let new_p = Path::new(file_path);
+                if let Some(old_p) = prev_recalled_path {
+                    if old_p != new_p {
+                        self.indexer.remove_single_file(&old_p);
+                    }
+                }
+                self.indexer.upsert_single_file(new_p);
+            }
+            ArchiveOutcome::DeletedRecalled { deleted_path } => {
+                self.indexer.remove_single_file(Path::new(deleted_path));
+            }
+            ArchiveOutcome::EmptySkipped => {}
+        }
+
+        Ok((outcome, has_last_archived, next_epoch))
+    }
+
+    pub fn discard_draft_inner(&self) -> (bool, u64) {
+        let mut draft = self.draft.lock();
+        draft.discard_current_draft();
+        let next_epoch = self.draft_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        (draft.last_archived.is_some(), next_epoch)
+    }
+
+    pub fn recall_last_card_inner(&self) -> Result<(draft::LastArchivedCard, u64), String> {
+        let mut draft = self.draft.lock();
+        let recalled = draft.begin_recall_last()?;
+        let next_epoch = self.draft_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok((recalled, next_epoch))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +128,7 @@ pub struct FrontendBootState {
     pub is_recalling_last: bool,
     pub has_last_archived: bool,
     pub pinned: bool,
+    pub draft_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,6 +137,7 @@ pub struct WindowActivatedPayload {
     pub has_last_archived: bool,
     pub is_recalling_last: bool,
     pub pinned: bool,
+    pub draft_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,12 +145,14 @@ pub struct WindowActivatedPayload {
 pub struct ArchiveResponse {
     pub outcome: ArchiveOutcome,
     pub has_last_archived: bool,
+    pub draft_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscardResponse {
     pub has_last_archived: bool,
+    pub draft_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,12 +161,14 @@ pub struct RecallResponse {
     pub content: String,
     pub target_index: usize,
     pub filename: String,
+    pub draft_epoch: u64,
 }
 
 #[tauri::command]
 fn get_initial_state(state: State<'_, Arc<AppState>>) -> FrontendBootState {
     let cfg = state.config.read().clone();
     let draft = state.draft.lock();
+    let draft_epoch = state.draft_epoch.load(Ordering::Acquire);
     FrontendBootState {
         config: cfg,
         draft_content: draft.content.clone(),
@@ -81,13 +176,18 @@ fn get_initial_state(state: State<'_, Arc<AppState>>) -> FrontendBootState {
         is_recalling_last: draft.active_recall.is_some(),
         has_last_archived: draft.last_archived.is_some(),
         pinned: state.pinned.load(Ordering::Relaxed),
+        draft_epoch,
     }
 }
 
 #[tauri::command]
-fn sync_draft(state: State<'_, Arc<AppState>>, content: String, target_index: usize) {
-    let mut draft = state.draft.lock();
-    draft.update_content(content, target_index);
+fn sync_draft(
+    state: State<'_, Arc<AppState>>,
+    content: String,
+    target_index: usize,
+    epoch: Option<u64>,
+) -> bool {
+    state.sync_draft_with_epoch(content, target_index, epoch)
 }
 
 #[tauri::command]
@@ -98,34 +198,8 @@ fn archive_card(
     target_index: usize,
     hide_after: bool,
 ) -> Result<ArchiveResponse, String> {
-    let cfg = state.config.read().clone();
-    let prev_recalled_path = {
-        let draft = state.draft.lock();
-        draft.active_recall.as_ref().map(|r| r.file_path.clone())
-    };
-
-    let (outcome, has_last_archived) = {
-        let mut draft = state.draft.lock();
-        let res = archive_session(&cfg, &mut draft, content, target_index)?;
-        (res, draft.last_archived.is_some())
-    };
-
-    // 同步增量索引，确保新落盘或改名的卡片 0ms 可在下一张卡 [[ 补全中检索到
-    match &outcome {
-        ArchiveOutcome::Saved { file_path, .. } => {
-            let new_p = Path::new(file_path);
-            if let Some(old_p) = prev_recalled_path {
-                if old_p != new_p {
-                    state.indexer.remove_single_file(&old_p);
-                }
-            }
-            state.indexer.upsert_single_file(new_p);
-        }
-        ArchiveOutcome::DeletedRecalled { deleted_path } => {
-            state.indexer.remove_single_file(Path::new(deleted_path));
-        }
-        ArchiveOutcome::EmptySkipped => {}
-    }
+    let (outcome, has_last_archived, draft_epoch) =
+        state.archive_card_inner(content, target_index)?;
 
     if hide_after {
         if let Some(win) = app.get_webview_window("main") {
@@ -136,6 +210,7 @@ fn archive_card(
     Ok(ArchiveResponse {
         outcome,
         has_last_archived,
+        draft_epoch,
     })
 }
 
@@ -145,11 +220,7 @@ fn discard_draft(
     state: State<'_, Arc<AppState>>,
     hide_after: bool,
 ) -> Result<DiscardResponse, String> {
-    let has_last_archived = {
-        let mut draft = state.draft.lock();
-        draft.discard_current_draft();
-        draft.last_archived.is_some()
-    };
+    let (has_last_archived, draft_epoch) = state.discard_draft_inner();
 
     if hide_after {
         if let Some(win) = app.get_webview_window("main") {
@@ -157,13 +228,15 @@ fn discard_draft(
         }
     }
 
-    Ok(DiscardResponse { has_last_archived })
+    Ok(DiscardResponse {
+        has_last_archived,
+        draft_epoch,
+    })
 }
 
 #[tauri::command]
 fn recall_last_card(state: State<'_, Arc<AppState>>) -> Result<RecallResponse, String> {
-    let mut draft = state.draft.lock();
-    let recalled = draft.begin_recall_last()?;
+    let (recalled, draft_epoch) = state.recall_last_card_inner()?;
     let filename = recalled
         .file_path
         .file_name()
@@ -174,6 +247,7 @@ fn recall_last_card(state: State<'_, Arc<AppState>>) -> Result<RecallResponse, S
         content: recalled.raw_body,
         target_index: recalled.target_index,
         filename,
+        draft_epoch,
     })
 }
 
@@ -234,19 +308,20 @@ fn log_frontend_event(level: String, scope: String, message: String) {
 
 /// 前端 DOM 与键盘事件挂载完毕后回调：若当前窗口已处于显示态（如首次引导后立即弹出），补发一次内部焦点绑定
 #[tauri::command]
-fn notify_frontend_ready(app: AppHandle) {
+fn notify_frontend_ready(app: AppHandle, state: State<'_, Arc<AppState>>) {
     if let Some(win) = app.get_webview_window("main") {
         if win.is_visible().unwrap_or(false) {
+            let topmost = state.pinned.load(Ordering::Relaxed);
             log_debug!(
                 "WINDOW",
-                "Frontend ready while window is visible -> reinforcing WebView2 focus"
+                "Frontend ready while window is visible -> reinforcing WebView2 focus (topmost={topmost})"
             );
-            platform::show_topmost_and_force_focus(&win);
+            platform::show_and_force_focus(&win, topmost);
         }
     }
 }
 
-/// 唤起编辑弹窗：强制恢复固定在所有窗口最外层（HWND_TOPMOST），若原本处于隐藏态则定位到当前鼠标所在屏幕
+/// 唤起编辑弹窗：若原本处于隐藏态则定位到当前鼠标所在屏幕并遵循 `always_on_top_default`；若已显示则恢复最外层置顶并聚焦
 pub fn summon_window(app: &AppHandle, state: &Arc<AppState>) {
     let Some(win) = app.get_webview_window("main") else {
         log_error!("WINDOW", "summon_window failed: WebviewWindow 'main' not found");
@@ -254,33 +329,36 @@ pub fn summon_window(app: &AppHandle, state: &Arc<AppState>) {
     };
 
     let is_visible = win.is_visible().unwrap_or(false);
-    // 每次主动唤起笔记窗时，自动固定在最外层保证不被其他窗口遮挡
-    state.pinned.store(true, Ordering::Relaxed);
-
-    if !is_visible {
+    let should_pin = if !is_visible {
         let cfg = state.config.read();
         platform::position_on_cursor_monitor(&win, cfg.ui.width, cfg.ui.height);
-    }
+        cfg.ui.always_on_top_default
+    } else {
+        // 窗口已存在但可能被 Ctrl+Shift+P 取消置顶退至后方，再次唤起时恢复置顶
+        true
+    };
+    state.pinned.store(should_pin, Ordering::Relaxed);
 
-    platform::show_topmost_and_force_focus(&win);
+    platform::show_and_force_focus(&win, should_pin);
 
     let payload = {
         let draft = state.draft.lock();
         WindowActivatedPayload {
             has_last_archived: draft.last_archived.is_some(),
             is_recalling_last: draft.active_recall.is_some(),
-            pinned: true,
+            pinned: should_pin,
+            draft_epoch: state.draft_epoch.load(Ordering::Acquire),
         }
     };
     log_info!(
         "WINDOW",
-        "Summoned capture window as TOPMOST (was_visible={is_visible}, recalling={})",
+        "Summoned capture window (was_visible={is_visible}, pinned={should_pin}, recalling={})",
         payload.is_recalling_last
     );
     let _ = app.emit("app:window-activated", payload);
 }
 
-/// 全局热键处理：若当前可见、已固定在最外层且拥有输入焦点 -> 隐藏暂存草稿；否则 -> 唤起并固定到最外层聚焦
+/// 全局热键处理：若当前可见、已拥有输入焦点（且处于置顶状态或配置默认非置顶） -> 隐藏暂存草稿；否则 -> 唤起并聚焦
 pub fn toggle_capture_window(app: &AppHandle, state: &Arc<AppState>) {
     let Some(win) = app.get_webview_window("main") else {
         log_error!("WINDOW", "toggle_capture_window: WebviewWindow 'main' missing");
@@ -289,25 +367,47 @@ pub fn toggle_capture_window(app: &AppHandle, state: &Arc<AppState>) {
     let visible = win.is_visible().unwrap_or(false);
     let focused = win.is_focused().unwrap_or(false);
     let is_pinned = state.pinned.load(Ordering::Relaxed);
+    let always_on_top_default = state.config.read().ui.always_on_top_default;
 
-    if visible && is_pinned && focused {
+    if visible && focused && (is_pinned || !always_on_top_default) {
         let draft_chars = state.draft.lock().content.chars().count();
         log_info!(
             "WINDOW",
-            "Toggle -> hiding active topmost window (preserving draft chars={draft_chars})"
+            "Toggle -> hiding active capture window (preserving draft chars={draft_chars})"
         );
         let _ = win.hide();
     } else {
         log_info!(
             "WINDOW",
-            "Toggle -> summoning to topmost (prev visible={visible}, pinned={is_pinned}, focused={focused})"
+            "Toggle -> summoning window (prev visible={visible}, pinned={is_pinned}, focused={focused})"
         );
         summon_window(app, state);
     }
 }
 
-fn register_hotkey_from_config(app: &AppHandle, shortcut_str: &str) -> Result<(), String> {
-    let trimmed = shortcut_str.trim();
+fn format_tray_toggle_label(hotkey: &str) -> String {
+    format!("呼出 / 隐藏卡片窗 ({hotkey})")
+}
+
+fn format_tray_tooltip(hotkey: &str) -> String {
+    format!("ZettelQuick · 按 {hotkey} 速记卡片")
+}
+
+fn update_tray_hotkey_display(app: &AppHandle, state: &AppState, hotkey: &str) {
+    if let Some(tray) = app.tray_by_id("zettel-tray") {
+        let _ = tray.set_tooltip(Some(&format_tray_tooltip(hotkey)));
+    }
+    if let Some(updater) = state.tray_hotkey_updater.lock().as_ref() {
+        updater(hotkey);
+    }
+}
+
+fn register_hotkey_from_config(
+    app: &AppHandle,
+    new_shortcut: &str,
+    fallback_shortcut: Option<&str>,
+) -> Result<(), String> {
+    let trimmed = new_shortcut.trim();
     if trimmed.is_empty() {
         log_warn!("HOTKEY", "Global shortcut string is empty -> skipping registration");
         return Err("快捷键配置为空".to_string());
@@ -318,6 +418,7 @@ fn register_hotkey_from_config(app: &AppHandle, shortcut_str: &str) -> Result<()
         msg
     })?;
 
+    // 仅在确认新快捷键语法有效后再注销旧热键，解析失败时保持原热键不动
     let _ = app.global_shortcut().unregister_all();
     match app.global_shortcut().register(parsed) {
         Ok(_) => {
@@ -327,6 +428,24 @@ fn register_hotkey_from_config(app: &AppHandle, shortcut_str: &str) -> Result<()
         Err(e) => {
             let msg = format!("注册全局快捷键 '{trimmed}' 失败（可能被其他软件占用）: {e}");
             log_error!("HOTKEY", "{msg}");
+            if let Some(fb) = fallback_shortcut
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != trimmed)
+            {
+                if let Ok(fb_parsed) = fb.parse::<Shortcut>() {
+                    match app.global_shortcut().register(fb_parsed) {
+                        Ok(_) => {
+                            log_info!("HOTKEY", "Rolled back global shortcut to previous '{fb}'");
+                        }
+                        Err(fb_err) => {
+                            log_error!(
+                                "HOTKEY",
+                                "Failed rolling back global shortcut '{fb}': {fb_err}"
+                            );
+                        }
+                    }
+                }
+            }
             Err(msg)
         }
     }
@@ -334,9 +453,13 @@ fn register_hotkey_from_config(app: &AppHandle, shortcut_str: &str) -> Result<()
 
 fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> tauri::Result<()> {
     let hk = state.config.read().hotkey.toggle.clone();
-    let toggle_label = format!("呼出 / 隐藏卡片窗 ({hk})");
+    let toggle_label = format_tray_toggle_label(&hk);
 
     let item_toggle = MenuItem::with_id(app, "toggle", &toggle_label, true, None::<&str>)?;
+    let toggle_ref = item_toggle.clone();
+    *state.tray_hotkey_updater.lock() = Some(Box::new(move |new_hk: &str| {
+        let _ = toggle_ref.set_text(format_tray_toggle_label(new_hk));
+    }));
     let sep1 = PredefinedMenuItem::separator(app)?;
     let item_open_vault = MenuItem::with_id(app, "open_vault", "打开卡片盒目录", true, None::<&str>)?;
     let item_edit_cfg =
@@ -377,7 +500,7 @@ fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> tauri::Result<()> {
     let state_click = Arc::clone(&state);
 
     let mut tray_builder = TrayIconBuilder::with_id("zettel-tray")
-        .tooltip(&format!("ZettelQuick · 按 {hk} 速记卡片"))
+        .tooltip(&format_tray_tooltip(&hk))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| {
@@ -440,7 +563,118 @@ fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 监听同级 config.toml 保存事件，实时热重载快捷键、目录索引与界面配置
+/// 校验热重载读取到的 config.toml 文本：拒绝 0 字节截断写入瞬态与空 `vault_dir`
+fn validate_hot_reload_config_str(raw: &str) -> Result<AppConfig, String> {
+    if raw.trim().is_empty() {
+        return Err("config.toml 内容为空或正处于编辑器截断重写瞬态".to_string());
+    }
+    let cfg = parse_config_str(raw)?;
+    if cfg.vault_dir.trim().is_empty() {
+        return Err("config.toml 中 vault_dir 为空".to_string());
+    }
+    Ok(cfg)
+}
+
+fn apply_hot_reload_from_disk(app: &AppHandle, state: &Arc<AppState>, cfg_path: &Path) {
+    let Ok(raw) = fs::read_to_string(cfg_path) else {
+        log_warn!("CONFIG", "Hot-reload: failed reading '{}'", cfg_path.display());
+        return;
+    };
+    let mut new_cfg = match validate_hot_reload_config_str(&raw) {
+        Ok(c) => c,
+        Err(err) => {
+            log_warn!(
+                "CONFIG",
+                "Hot-reload skipped (keeping previous config and index): {err}"
+            );
+            return;
+        }
+    };
+
+    let prev_cfg = state.config.read().clone();
+    if new_cfg == prev_cfg {
+        return;
+    }
+
+    if new_cfg.logging != prev_cfg.logging {
+        logger::apply_logging_config(&new_cfg.logging);
+        log_info!(
+            "CONFIG",
+            "Hot-reloaded logging config: enabled={}, level='{}'",
+            new_cfg.logging.enabled,
+            new_cfg.logging.level
+        );
+    }
+
+    if new_cfg.hotkey.toggle != prev_cfg.hotkey.toggle {
+        log_info!(
+            "CONFIG",
+            "Hot-reloading global hotkey: '{}' -> '{}'",
+            prev_cfg.hotkey.toggle,
+            new_cfg.hotkey.toggle
+        );
+        match register_hotkey_from_config(
+            app,
+            &new_cfg.hotkey.toggle,
+            Some(&prev_cfg.hotkey.toggle),
+        ) {
+            Ok(()) => {
+                update_tray_hotkey_display(app, state, &new_cfg.hotkey.toggle);
+            }
+            Err(err) => {
+                log_error!(
+                    "CONFIG",
+                    "Hot-reload hotkey '{}' failed ({err}); keeping previous hotkey '{}'",
+                    new_cfg.hotkey.toggle,
+                    prev_cfg.hotkey.toggle
+                );
+                new_cfg.hotkey.toggle = prev_cfg.hotkey.toggle.clone();
+            }
+        }
+    }
+
+    if new_cfg == prev_cfg {
+        return;
+    }
+
+    let need_reindex = new_cfg.vault_dir != prev_cfg.vault_dir
+        || new_cfg.ignore_dirs != prev_cfg.ignore_dirs
+        || new_cfg.frontmatter.extra_tags != prev_cfg.frontmatter.extra_tags;
+
+    *state.config.write() = new_cfg.clone();
+
+    if new_cfg.ui.always_on_top_default != prev_cfg.ui.always_on_top_default {
+        state
+            .pinned
+            .store(new_cfg.ui.always_on_top_default, Ordering::Relaxed);
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.set_always_on_top(new_cfg.ui.always_on_top_default);
+        }
+    }
+
+    if new_cfg.ui.width != prev_cfg.ui.width || new_cfg.ui.height != prev_cfg.ui.height {
+        if let Some(win) = app.get_webview_window("main") {
+            if win.is_visible().unwrap_or(false) {
+                platform::resize_window_on_current_monitor(
+                    &win,
+                    new_cfg.ui.width,
+                    new_cfg.ui.height,
+                );
+            }
+        }
+    }
+
+    if need_reindex {
+        log_info!("CONFIG", "Vault or index rules changed -> triggering full reindex");
+        state.indexer.rebuild_and_watch(&new_cfg);
+    } else {
+        log_info!("CONFIG", "Hot-reloaded config.toml successfully");
+    }
+
+    let _ = app.emit("app:config-updated", &new_cfg);
+}
+
+/// 监听同级 config.toml 保存事件（带 120ms 防抖合并），实时热重载快捷键、目录索引与界面配置
 fn start_config_hot_reload_watcher(app: AppHandle, state: Arc<AppState>) {
     let cfg_path = config_file_path();
     let Some(parent_dir) = cfg_path.parent().map(|p| p.to_path_buf()) else {
@@ -448,79 +682,42 @@ fn start_config_hot_reload_watcher(app: AppHandle, state: Arc<AppState>) {
     };
     let target_file_name = cfg_path.file_name().map(|n| n.to_os_string());
 
-    let state_for_cb = Arc::clone(&state);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let state_for_worker = Arc::clone(&state);
+    let cfg_path_for_worker = cfg_path.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("config-hot-reload-debouncer".to_string())
+        .spawn(move || {
+            const DEBOUNCE_WINDOW: Duration = Duration::from_millis(120);
+            while rx.recv().is_ok() {
+                loop {
+                    match rx.recv_timeout(DEBOUNCE_WINDOW) {
+                        Ok(()) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                apply_hot_reload_from_disk(&app, &state_for_worker, &cfg_path_for_worker);
+            }
+        })
+    {
+        log_warn!("CONFIG", "Failed spawning config hot-reload debouncer thread: {e}");
+        return;
+    }
+
     let watcher_res = RecommendedWatcher::new(
         move |res: Result<Event, notify::Error>| {
             let Ok(event) = res else { return };
             if !matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
                 return;
             }
-            let hit = event.paths.iter().any(|p| p.file_name() == target_file_name.as_deref());
-            if !hit {
-                return;
+            let hit = event
+                .paths
+                .iter()
+                .any(|p| p.file_name() == target_file_name.as_deref());
+            if hit {
+                let _ = tx.send(());
             }
-
-            let Ok(raw) = fs::read_to_string(&cfg_path) else {
-                log_warn!("CONFIG", "Hot-reload: failed reading '{}'", cfg_path.display());
-                return;
-            };
-            let new_cfg = match parse_config_str(&raw) {
-                Ok(c) => c,
-                Err(err) => {
-                    // 用户编辑到一半语法暂未闭合时保持原配置运行，但写入明确日志方便排错
-                    log_warn!(
-                        "CONFIG",
-                        "Hot-reload skipped due to invalid config.toml syntax (keeping previous config): {err}"
-                    );
-                    return;
-                }
-            };
-
-            let prev_cfg = state_for_cb.config.read().clone();
-            if new_cfg == prev_cfg {
-                return;
-            }
-
-            if new_cfg.logging != prev_cfg.logging {
-                logger::apply_logging_config(&new_cfg.logging);
-                log_info!(
-                    "CONFIG",
-                    "Hot-reloaded logging config: enabled={}, level='{}'",
-                    new_cfg.logging.enabled,
-                    new_cfg.logging.level
-                );
-            }
-
-            if new_cfg.hotkey.toggle != prev_cfg.hotkey.toggle {
-                log_info!(
-                    "CONFIG",
-                    "Hot-reloading global hotkey: '{}' -> '{}'",
-                    prev_cfg.hotkey.toggle,
-                    new_cfg.hotkey.toggle
-                );
-                let _ = register_hotkey_from_config(&app, &new_cfg.hotkey.toggle);
-                if let Some(tray) = app.tray_by_id("zettel-tray") {
-                    let _ = tray.set_tooltip(Some(&format!(
-                        "ZettelQuick · 按 {} 速记卡片",
-                        new_cfg.hotkey.toggle
-                    )));
-                }
-            }
-
-            let need_reindex = new_cfg.vault_dir != prev_cfg.vault_dir
-                || new_cfg.ignore_dirs != prev_cfg.ignore_dirs
-                || new_cfg.frontmatter.extra_tags != prev_cfg.frontmatter.extra_tags;
-
-            *state_for_cb.config.write() = new_cfg.clone();
-
-            if need_reindex {
-                log_info!("CONFIG", "Vault or index rules changed -> triggering full reindex");
-                state_for_cb.indexer.rebuild_and_watch(&new_cfg);
-            } else {
-                log_info!("CONFIG", "Hot-reloaded config.toml successfully");
-            }
-
-            let _ = app.emit("app:config-updated", &new_cfg);
         },
         NotifyConfig::default(),
     );
@@ -532,54 +729,55 @@ fn start_config_hot_reload_watcher(app: AppHandle, state: Arc<AppState>) {
     }
 }
 
-fn configure_main_window(win: &WebviewWindow, _cfg: &AppConfig) {
+fn configure_main_window(win: &WebviewWindow, cfg: &AppConfig) {
     platform::apply_window_chrome(win);
     // 初始化阶段窗口尚处于隐藏态（visible: false），仅标记置顶属性，绝不触发显示或抢焦点
-    let _ = win.set_always_on_top(true);
+    let _ = win.set_always_on_top(cfg.ui.always_on_top_default);
 }
 
 pub fn run() {
-    platform::heal_autostart_path_if_enabled();
-
-    let (initial_cfg, is_first_init) = load_or_init_config();
-    logger::apply_logging_config(&initial_cfg.logging);
-
-    let indexer = VaultIndexer::new();
-    indexer.rebuild_and_watch(&initial_cfg);
-
-    let shared_state = Arc::new(AppState {
-        config: RwLock::new(initial_cfg.clone()),
-        draft: Mutex::new(DraftSession::new(draft_cache_path())),
-        indexer,
-        pinned: AtomicBool::new(true),
-        config_watcher: Mutex::new(None),
-    });
-
-    let state_for_single = Arc::clone(&shared_state);
-    let state_for_hotkey = Arc::clone(&shared_state);
-    let state_for_setup = Arc::clone(&shared_state);
-
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // 再次双击 .exe 时直接唤醒已驻留实例的编辑窗
-            log_info!(
-                "APP",
-                "Second instance launch intercepted (args={args:?}) -> summoning existing window"
-            );
-            summon_window(app, &state_for_single);
+            if let Some(state) = app.try_state::<Arc<AppState>>() {
+                log_info!(
+                    "APP",
+                    "Second instance launch intercepted (args={args:?}) -> summoning existing window"
+                );
+                summon_window(app, &state);
+            } else {
+                log_warn!(
+                    "APP",
+                    "Second instance launch intercepted before AppState ready (args={args:?})"
+                );
+            }
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(move |app, shortcut, event| {
+                .with_handler(|app, shortcut, event| {
                     if event.state() == ShortcutState::Pressed {
-                        log_debug!("HOTKEY", "Global shortcut pressed: {shortcut:?}");
-                        toggle_capture_window(app, &state_for_hotkey);
+                        if let Some(state) = app.try_state::<Arc<AppState>>() {
+                            log_debug!("HOTKEY", "Global shortcut pressed: {shortcut:?}");
+                            toggle_capture_window(app, &state);
+                        }
                     }
                 })
                 .build(),
         )
-        .manage(shared_state)
-        .setup(move |app| {
+        .setup(|app| {
+            // 必须在 single_instance 插件完成主实例独占检查后再执行自启修复、配置加载、索引扫描与草稿恢复
+            platform::heal_autostart_path_if_enabled();
+
+            let (initial_cfg, is_first_init) = load_or_init_config();
+            logger::apply_logging_config(&initial_cfg.logging);
+
+            let indexer = VaultIndexer::new();
+            let draft = DraftSession::new(draft_cache_path());
+            let shared_state = Arc::new(AppState::new(initial_cfg.clone(), draft, indexer));
+
+            app.manage(Arc::clone(&shared_state));
+            shared_state.indexer.rebuild_and_watch(&initial_cfg);
+
             let handle = app.handle().clone();
             if let Some(win) = app.get_webview_window("main") {
                 configure_main_window(&win, &initial_cfg);
@@ -598,9 +796,9 @@ pub fn run() {
                 });
             }
 
-            setup_tray(&handle, Arc::clone(&state_for_setup))?;
-            let _ = register_hotkey_from_config(&handle, &initial_cfg.hotkey.toggle);
-            start_config_hot_reload_watcher(handle.clone(), Arc::clone(&state_for_setup));
+            setup_tray(&handle, Arc::clone(&shared_state))?;
+            let _ = register_hotkey_from_config(&handle, &initial_cfg.hotkey.toggle, None);
+            start_config_hot_reload_watcher(handle.clone(), Arc::clone(&shared_state));
 
             // 首次初始化完配置（或带 --show 参数启动）时主动弹出一次卡片窗作为就绪反馈
             let launched_via_autostart = std::env::args().any(|a| a == "--autostart");
@@ -610,7 +808,7 @@ pub fn run() {
                 "Tauri setup ready (is_first_init={is_first_init}, autostart={launched_via_autostart}, force_show={force_show})"
             );
             if (is_first_init && !launched_via_autostart) || force_show {
-                summon_window(&handle, &state_for_setup);
+                summon_window(&handle, &shared_state);
             }
 
             Ok(())
@@ -629,10 +827,117 @@ pub fn run() {
             log_frontend_event,
             notify_frontend_ready,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .unwrap_or_else(|e| {
-            log_error!("APP", "Fatal error running Tauri application: {e}");
+            log_error!("APP", "Fatal error building Tauri application: {e}");
             logger::flush_logs();
             panic!("启动 ZettelQuick 失败: {e}");
         });
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                state.draft.lock().persist_snapshot();
+            }
+            logger::flush_logs();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_state(tmp_dir: &Path) -> AppState {
+        let vault_dir = tmp_dir.join("vault");
+        fs::create_dir_all(vault_dir.join("00-Inbox")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.vault_dir = vault_dir.to_string_lossy().into_owned();
+        cfg = cfg.normalized();
+
+        let draft = DraftSession::new(tmp_dir.join("draft.json"));
+        let indexer = VaultIndexer::new();
+        indexer.rebuild_and_watch(&cfg);
+        AppState::new(cfg, draft, indexer)
+    }
+
+    #[test]
+    fn validate_hot_reload_rejects_empty_and_blank_vault() {
+        assert!(validate_hot_reload_config_str("").is_err());
+        assert!(validate_hot_reload_config_str("   \r\n\t ").is_err());
+        assert!(validate_hot_reload_config_str("vault_dir = \"\"\n").is_err());
+        assert!(validate_hot_reload_config_str("vault_dir = \"   \"\n").is_err());
+        assert!(validate_hot_reload_config_str("vault_dir = [unclosed").is_err());
+
+        let ok = validate_hot_reload_config_str("vault_dir = 'C:\\Notes\\Vault'\n").unwrap();
+        assert_eq!(ok.vault_dir, r"C:\Notes\Vault");
+    }
+
+    #[test]
+    fn sync_draft_epoch_drops_stale_sync_after_archive_discard_and_recall() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zettel_lib_epoch_test_{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let state = make_test_state(&tmp_dir);
+        assert_eq!(state.draft_epoch.load(Ordering::Acquire), 0);
+
+        // 当前 epoch=0 同步成功，不传 epoch 也保持向后兼容
+        assert!(state.sync_draft_with_epoch("Card A".to_string(), 0, Some(0)));
+        assert!(state.sync_draft_with_epoch("Card A v2".to_string(), 0, None));
+        assert_eq!(state.draft.lock().content, "Card A v2");
+
+        // 归档完成后 epoch 递增为 1，旧 epoch=0 的延迟 sync_draft 必须被丢弃
+        let (outcome, has_last, epoch1) = state
+            .archive_card_inner("Card A final".to_string(), 0)
+            .unwrap();
+        assert!(matches!(outcome, ArchiveOutcome::Saved { .. }));
+        assert!(has_last);
+        assert_eq!(epoch1, 1);
+        assert!(
+            !state.sync_draft_with_epoch("Stale overwrite".to_string(), 0, Some(0)),
+            "stale epoch=0 sync must be rejected"
+        );
+        assert!(state.draft.lock().content.is_empty());
+
+        // 唤回上一张卡片推进 epoch 到 2
+        let (recalled, epoch2) = state.recall_last_card_inner().unwrap();
+        assert_eq!(epoch2, 2);
+        assert_eq!(recalled.raw_body, "Card A final");
+        assert!(!state.sync_draft_with_epoch("Old epoch=1".to_string(), 0, Some(1)));
+
+        // 放弃草稿推进 epoch 到 3
+        let (has_last_after_discard, epoch3) = state.discard_draft_inner();
+        assert!(has_last_after_discard);
+        assert_eq!(epoch3, 3);
+        assert!(!state.sync_draft_with_epoch("Old epoch=2".to_string(), 0, Some(2)));
+        assert!(state.sync_draft_with_epoch("Fresh card".to_string(), 0, Some(3)));
+        assert_eq!(state.draft.lock().content, "Fresh card");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn app_state_respects_always_on_top_default_setting() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zettel_lib_pin_test_{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(2)
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.ui.always_on_top_default = false;
+        let state = AppState::new(
+            cfg,
+            DraftSession::new(tmp_dir.join("draft.json")),
+            VaultIndexer::new(),
+        );
+        assert!(!state.pinned.load(Ordering::Relaxed));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }
