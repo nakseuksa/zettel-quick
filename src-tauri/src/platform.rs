@@ -559,58 +559,7 @@ pub fn start_wayland_global_shortcut_portal(
             }
         };
 
-        let already_bound = match proxy.list_shortcuts(&session).await {
-            Ok(req) => match req.response() {
-                Ok(resp) => resp.shortcuts().iter().any(|s| s.id() == "toggle"),
-                Err(_) => false,
-            },
-            Err(_) => false,
-        };
-
-        if !already_bound {
-            let xdg_trigger = convert_hotkey_to_xdg_trigger(&preferred_hotkey);
-            let mut new_shortcut =
-                NewShortcut::new("toggle", "呼出 / 隐藏 ZettelQuick 卡片窗");
-            if let Some(ref trigger) = xdg_trigger {
-                new_shortcut = new_shortcut.preferred_trigger(Some(trigger.as_str()));
-            }
-            match proxy.bind_shortcuts(&session, &[new_shortcut], None).await {
-                Ok(req) => match req.response() {
-                    Ok(resp) => {
-                        let summary: Vec<String> = resp
-                            .shortcuts()
-                            .iter()
-                            .map(|s| format!("{}={}", s.id(), s.trigger_description()))
-                            .collect();
-                        crate::log_info!(
-                            "HOTKEY",
-                            "Bound Wayland XDG GlobalShortcuts portal (preferred='{}', xdg={:?}, bound={:?})",
-                            preferred_hotkey,
-                            xdg_trigger,
-                            summary
-                        );
-                    }
-                    Err(e) => {
-                        crate::log_warn!(
-                            "HOTKEY",
-                            "Wayland GlobalShortcuts bind response rejected/cancelled ({e}); you can still bind `zettel-quick --toggle` in system settings"
-                        );
-                    }
-                },
-                Err(e) => {
-                    crate::log_warn!(
-                        "HOTKEY",
-                        "Wayland GlobalShortcuts bind_shortcuts call failed ({e}); you can still bind `zettel-quick --toggle` in system settings"
-                    );
-                }
-            }
-        } else {
-            crate::log_info!(
-                "HOTKEY",
-                "Reusing existing Wayland XDG GlobalShortcuts binding for 'toggle'"
-            );
-        }
-
+        // 先订阅 Activated 信号再执行 BindShortcuts，避免绑定完成瞬间的按键事件丢失
         let mut activated_stream = match proxy.receive_activated().await {
             Ok(s) => s,
             Err(e) => {
@@ -621,6 +570,46 @@ pub fn start_wayland_global_shortcut_portal(
                 return;
             }
         };
+
+        // 每次新建会话都必须显式调用 BindShortcuts：
+        // KDE Plasma 6 (xdg-desktop-portal-kde + kglobalaccel) 下，ListShortcuts 仅返回持久化的历史配置，
+        // 若因检测到历史记录而跳过 BindShortcuts，kglobalaccel 组件会保持 isActive=false，
+        // 导致应用重启或系统重启后全局快捷键完全失效。
+        let xdg_trigger = convert_hotkey_to_xdg_trigger(&preferred_hotkey);
+        let mut new_shortcut = NewShortcut::new("toggle", "呼出 / 隐藏 ZettelQuick 卡片窗");
+        if let Some(ref trigger) = xdg_trigger {
+            new_shortcut = new_shortcut.preferred_trigger(Some(trigger.as_str()));
+        }
+        match proxy.bind_shortcuts(&session, &[new_shortcut], None).await {
+            Ok(req) => match req.response() {
+                Ok(resp) => {
+                    let summary: Vec<String> = resp
+                        .shortcuts()
+                        .iter()
+                        .map(|s| format!("{}={}", s.id(), s.trigger_description()))
+                        .collect();
+                    crate::log_info!(
+                        "HOTKEY",
+                        "Bound Wayland XDG GlobalShortcuts portal (preferred='{}', xdg={:?}, bound={:?})",
+                        preferred_hotkey,
+                        xdg_trigger,
+                        summary
+                    );
+                }
+                Err(e) => {
+                    crate::log_warn!(
+                        "HOTKEY",
+                        "Wayland GlobalShortcuts bind response rejected/cancelled ({e}); you can still bind `zettel-quick --toggle` in system settings"
+                    );
+                }
+            },
+            Err(e) => {
+                crate::log_warn!(
+                    "HOTKEY",
+                    "Wayland GlobalShortcuts bind_shortcuts call failed ({e}); you can still bind `zettel-quick --toggle` in system settings"
+                );
+            }
+        }
 
         // 保持 session 存活直至进程退出，持续接收全局快捷键激活事件
         let _keep_session_alive = session;
