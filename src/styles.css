@@ -13,7 +13,7 @@
   --accent-soft: rgba(2, 132, 199, 0.12);
   --warn-bg: rgba(245, 158, 11, 0.14);
   --warn-text: #b45309;
-  --editor-font-family: "Microsoft YaHei UI", "Cascadia Mono", "Segoe UI", sans-serif;
+  --editor-font-family: "Microsoft YaHei UI", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "Cascadia Mono", "Segoe UI", system-ui, sans-serif;
   --editor-font-size: 16px;
 }
 
@@ -66,7 +66,7 @@ body {
   overflow: hidden;
   background: var(--bg-surface);
   color: var(--text-primary);
-  font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  font-family: "Microsoft YaHei UI", "Noto Sans CJK SC", "Source Han Sans SC", "Segoe UI", system-ui, sans-serif;
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }

@@ -412,6 +412,15 @@ fn register_hotkey_from_config(
         log_warn!("HOTKEY", "Global shortcut string is empty -> skipping registration");
         return Err("快捷键配置为空".to_string());
     }
+
+    if platform::is_wayland_session() {
+        log_info!(
+            "HOTKEY",
+            "Wayland session uses XDG GlobalShortcuts portal / system shortcuts (`zettel-quick --toggle`); skipping X11 global_shortcut registration for '{trimmed}'"
+        );
+        return Ok(());
+    }
+
     let parsed: Shortcut = trimmed.parse().map_err(|e| {
         let msg = format!("无法解析快捷键 '{trimmed}': {e:?}");
         log_error!("HOTKEY", "{msg}");
@@ -736,23 +745,46 @@ fn configure_main_window(win: &WebviewWindow, cfg: &AppConfig) {
 }
 
 pub fn run() {
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            // 再次双击 .exe 时直接唤醒已驻留实例的编辑窗
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
+        |app, args, _cwd| {
+            // 再次启动程序（或通过桌面快捷方式调用 `zettel-quick --toggle`）时，直接控制已驻留实例
             if let Some(state) = app.try_state::<Arc<AppState>>() {
-                log_info!(
-                    "APP",
-                    "Second instance launch intercepted (args={args:?}) -> summoning existing window"
-                );
-                summon_window(app, &state);
+                let want_toggle = args.iter().any(|a| a == "--toggle");
+                let want_hide = args.iter().any(|a| a == "--hide");
+                if want_toggle {
+                    log_info!(
+                        "APP",
+                        "Second instance launch with --toggle (args={args:?}) -> toggling existing window"
+                    );
+                    toggle_capture_window(app, &state);
+                } else if want_hide {
+                    log_info!(
+                        "APP",
+                        "Second instance launch with --hide (args={args:?}) -> hiding existing window"
+                    );
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.hide();
+                    }
+                } else {
+                    log_info!(
+                        "APP",
+                        "Second instance launch intercepted (args={args:?}) -> summoning existing window"
+                    );
+                    summon_window(app, &state);
+                }
             } else {
                 log_warn!(
                     "APP",
                     "Second instance launch intercepted before AppState ready (args={args:?})"
                 );
             }
-        }))
-        .plugin(
+        },
+    ));
+
+    // Linux Wayland 会话由 XDG Desktop Portal GlobalShortcuts 接管全局快捷键，
+    // 跳过 X11 专属的 global-shortcut 插件初始化（防止纯 Wayland 无 DISPLAY 时初始化失败）
+    if !platform::is_wayland_session() {
+        builder = builder.plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
                     if event.state() == ShortcutState::Pressed {
@@ -763,7 +795,10 @@ pub fn run() {
                     }
                 })
                 .build(),
-        )
+        );
+    }
+
+    let app = builder
         .setup(|app| {
             // 必须在 single_instance 插件完成主实例独占检查后再执行自启修复、配置加载、索引扫描与草稿恢复
             platform::heal_autostart_path_if_enabled();
@@ -785,7 +820,7 @@ pub fn run() {
                 let win_handle = handle.clone();
                 win.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
-                        // 拦截 Alt+F4，转为归档当前卡片并隐藏回托盘，保持 WebView2 热驻留
+                        // 拦截 Alt+F4，转为归档当前卡片并隐藏回托盘，保持 WebView 热驻留
                         log_info!(
                             "WINDOW",
                             "CloseRequested (Alt+F4) intercepted -> requesting archive and hide"
@@ -797,12 +832,21 @@ pub fn run() {
             }
 
             setup_tray(&handle, Arc::clone(&shared_state))?;
-            let _ = register_hotkey_from_config(&handle, &initial_cfg.hotkey.toggle, None);
+            if platform::is_wayland_session() {
+                #[cfg(target_os = "linux")]
+                platform::start_wayland_global_shortcut_portal(
+                    handle.clone(),
+                    Arc::clone(&shared_state),
+                    initial_cfg.hotkey.toggle.clone(),
+                );
+            } else {
+                let _ = register_hotkey_from_config(&handle, &initial_cfg.hotkey.toggle, None);
+            }
             start_config_hot_reload_watcher(handle.clone(), Arc::clone(&shared_state));
 
-            // 首次初始化完配置（或带 --show 参数启动）时主动弹出一次卡片窗作为就绪反馈
+            // 首次初始化完配置（或带 --show / --toggle 参数启动）时主动弹出一次卡片窗作为就绪反馈
             let launched_via_autostart = std::env::args().any(|a| a == "--autostart");
-            let force_show = std::env::args().any(|a| a == "--show");
+            let force_show = std::env::args().any(|a| a == "--show" || a == "--toggle");
             log_info!(
                 "APP",
                 "Tauri setup ready (is_first_init={is_first_init}, autostart={launched_via_autostart}, force_show={force_show})"

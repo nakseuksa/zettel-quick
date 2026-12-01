@@ -383,18 +383,50 @@ editor.addEventListener("scroll", () => {
 
 // 粘贴事件拦截：若剪贴板包含截图则自动保存为 PNG 附件并插入纯文本 ![[...png]]
 editor.addEventListener("paste", async (e: ClipboardEvent) => {
-  const items = e.clipboardData?.items;
-  if (!items) return;
+  const clipboard = e.clipboardData;
+  if (!clipboard) return;
 
+  const items = clipboard.items;
+  const files = clipboard.files;
   let hasImage = false;
   let hasPlainText = false;
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (item.type.startsWith("image/")) hasImage = true;
-    if (item.type === "text/plain") hasPlainText = true;
+
+  if (items) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.type.startsWith("image/")) hasImage = true;
+      if (item.type === "text/plain") hasPlainText = true;
+    }
+  }
+  if (!hasImage && files) {
+    for (let i = 0; i < files.length; i++) {
+      if (files[i].type.startsWith("image/")) {
+        hasImage = true;
+        break;
+      }
+    }
+  }
+  const types = clipboard.types ? Array.from(clipboard.types) : [];
+  if (!hasImage && types.some((t) => t.startsWith("image/"))) {
+    hasImage = true;
+  }
+  if (
+    !hasPlainText &&
+    (types.includes("text/plain") ||
+      (typeof clipboard.getData === "function" && clipboard.getData("text/plain").length > 0))
+  ) {
+    hasPlainText = true;
   }
 
-  if (hasImage && !hasPlainText) {
+  // Linux Wayland 下的 WebKitGTK 对纯截图剪贴板有时暴露空 DataTransfer，此时回退到后端探测剪贴板位图
+  const maybeEmptyWebKitImage =
+    !hasPlainText &&
+    !hasImage &&
+    (!items || items.length === 0) &&
+    (!files || files.length === 0) &&
+    types.length === 0;
+
+  if ((hasImage && !hasPlainText) || maybeEmptyWebKitImage) {
     e.preventDefault();
     const pasteEpoch = sessionEpoch;
     try {

@@ -141,13 +141,29 @@ impl Default for FrontmatterConfig {
     }
 }
 
+fn default_font_family() -> String {
+    #[cfg(windows)]
+    {
+        "Microsoft YaHei UI, Cascadia Mono, Segoe UI, sans-serif".to_string()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "-apple-system, BlinkMacSystemFont, PingFang SC, Hiragino Sans GB, sans-serif".to_string()
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        "Noto Sans CJK SC, Source Han Sans SC, WenQuanYi Micro Hei, Noto Sans, system-ui, sans-serif"
+            .to_string()
+    }
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: "system".to_string(),
             width: 640,
             height: 360,
-            font_family: "Microsoft YaHei UI, Cascadia Mono, Segoe UI, sans-serif".to_string(),
+            font_family: default_font_family(),
             font_size: 16,
             always_on_top_default: true,
         }
@@ -474,20 +490,100 @@ pub fn portable_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
+#[cfg(not(windows))]
+fn xdg_dir(env_key: &str, home_fallback: &[&str]) -> Option<PathBuf> {
+    if let Ok(val) = std::env::var(env_key) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                return Some(p);
+            }
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    let home_trimmed = home.trim();
+    if home_trimmed.is_empty() {
+        return None;
+    }
+    let mut path = PathBuf::from(home_trimmed);
+    for seg in home_fallback {
+        path.push(seg);
+    }
+    Some(path)
+}
+
+#[cfg(not(windows))]
+pub fn xdg_config_home() -> Option<PathBuf> {
+    xdg_dir("XDG_CONFIG_HOME", &[".config"])
+}
+
+#[cfg(not(windows))]
+pub fn xdg_state_home() -> Option<PathBuf> {
+    xdg_dir("XDG_STATE_HOME", &[".local", "state"])
+}
+
+pub fn default_fallback_vault_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        portable_dir().join("cards")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let home_trimmed = home.trim();
+            if !home_trimmed.is_empty() {
+                let home_dir = PathBuf::from(home_trimmed);
+                let docs = home_dir.join("Documents");
+                if docs.is_dir() {
+                    return docs.join("ZettelQuick");
+                }
+                return home_dir.join("ZettelQuick");
+            }
+        }
+        local_cache_dir().join("cards")
+    }
+}
+
 pub fn config_file_path() -> PathBuf {
     if let Ok(override_path) = std::env::var("ZETTEL_CONFIG_PATH") {
         if !override_path.trim().is_empty() {
             return PathBuf::from(override_path);
         }
     }
-    portable_dir().join("config.toml")
+    #[cfg(windows)]
+    {
+        portable_dir().join("config.toml")
+    }
+    #[cfg(not(windows))]
+    {
+        // Linux/Unix 兼容便携模式：若可执行文件同级目录已放有 config.toml，则优先使用
+        let portable_cfg = portable_dir().join("config.toml");
+        if portable_cfg.exists() {
+            return portable_cfg;
+        }
+        if let Some(cfg_home) = xdg_config_home() {
+            let dir = cfg_home.join("zettel-quick");
+            let _ = fs::create_dir_all(&dir);
+            return dir.join("config.toml");
+        }
+        portable_cfg
+    }
 }
 
 pub fn local_cache_dir() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir());
-    let dir = base.join("ZettelQuick");
+    #[cfg(windows)]
+    let dir = {
+        let base = std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        base.join("ZettelQuick")
+    };
+    #[cfg(not(windows))]
+    let dir = xdg_state_home()
+        .map(|d| d.join("zettel-quick"))
+        .unwrap_or_else(|| std::env::temp_dir().join("zettel-quick"));
+
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -740,16 +836,26 @@ fn patch_vault_dir_in_toml(raw: &str, new_vault: &Path) -> String {
 
 pub fn render_commented_config_toml(vault_dir: &Path) -> String {
     let vault_toml = format_toml_path_value(&vault_dir.to_string_lossy());
+    let font_family_toml = toml::Value::String(default_font_family()).to_string();
+    #[cfg(windows)]
+    let path_tip = "提示：Windows 路径建议使用单引号 '...' 包裹，无需双写反斜杠";
+    #[cfg(not(windows))]
+    let path_tip = "提示：Linux/macOS 路径使用正斜杠 '/'，单引号或双引号均可";
+    #[cfg(windows)]
+    let log_path_hint = r"%LOCALAPPDATA%\ZettelQuick\logs\zettel-quick.log";
+    #[cfg(not(windows))]
+    let log_path_hint = "~/.local/state/zettel-quick/logs/zettel-quick.log";
+
     format!(
         r#"# ============================================================================
 # ZettelQuick 配置文件（修改并保存本文件后会自动热重载生效）
-# 提示：Windows 路径建议使用单引号 '...' 包裹，无需双写反斜杠
+# {path_tip}
 # ============================================================================
 
 # 知识库根目录（全库 [[双链]] 与 #标签 索引范围）
 vault_dir = {vault_toml}
 
-# 可切换的落盘目标子目录（相对 vault_dir，支持多级子目录如 "00. 笔记盒\00-Inbox" 或 "aaa/bbb"；设为空字符串 "" 表示直接存入根目录）
+# 可切换的落盘目标子目录（相对 vault_dir，支持多级子目录如 "00. 笔记盒/00-Inbox" 或 "aaa/bbb"；设为空字符串 "" 表示直接存入根目录）
 # 第一项为默认落盘目录，在编辑器内按 Ctrl+Tab 可循环切换
 targets = [
   {{ name = "闪念盒", path = "00-Inbox" }},
@@ -763,7 +869,7 @@ attachments_dir = "attachments"
 ignore_dirs = [".obsidian", ".git", ".trash", ".vscode", "node_modules", "attachments"]
 
 [hotkey]
-# 全局呼出 / 隐藏切换快捷键
+# 全局呼出 / 隐藏切换快捷键（Wayland 下通过系统 GlobalShortcuts 门户注册，或将桌面快捷键绑定至 zettel-quick --toggle）
 toggle = "Ctrl+Alt+N"
 
 [naming]
@@ -788,13 +894,13 @@ extra_tags = []
 theme = "system"
 width = 640
 height = 360
-font_family = "Microsoft YaHei UI, Cascadia Mono, Segoe UI, sans-serif"
+font_family = {font_family_toml}
 font_size = 16
 # 呼出笔记窗口时默认固定在所有窗口最外层（可通过 Ctrl+Shift+P 取消置顶并退到其他窗口后面）
 always_on_top_default = true
 
 [logging]
-# 行为与诊断日志（默认输出至 %LOCALAPPDATA%\ZettelQuick\logs\zettel-quick.log，可通过托盘菜单直接打开）
+# 行为与诊断日志（默认输出至 {log_path_hint}，可通过托盘菜单直接打开）
 enabled = true
 # 日志详细程度："debug" | "info" | "warn" | "error"（遇到疑难问题可临时改为 "debug" 保存即刻生效）
 level = "info"
@@ -858,7 +964,7 @@ pub fn load_or_init_config() -> (AppConfig, bool) {
                         cfg_path.display()
                     );
                     let mut fallback = AppConfig::default();
-                    let default_vault = portable_dir().join("cards");
+                    let default_vault = default_fallback_vault_dir();
                     let _ = fs::create_dir_all(&default_vault);
                     fallback.vault_dir = default_vault.to_string_lossy().into_owned();
                     return (fallback.normalized(), false);
@@ -889,7 +995,7 @@ pub fn load_or_init_config() -> (AppConfig, bool) {
                 .pick_folder()
         })
         .unwrap_or_else(|| {
-            let fallback_dir = portable_dir().join("cards");
+            let fallback_dir = default_fallback_vault_dir();
             crate::log_warn!(
                 "CONFIG",
                 "Folder picker cancelled -> falling back to '{}'",
@@ -904,6 +1010,9 @@ pub fn load_or_init_config() -> (AppConfig, bool) {
             "Failed to create vault directory '{}': {e}",
             chosen_vault.display()
         );
+    }
+    if let Some(cfg_parent) = cfg_path.parent() {
+        let _ = fs::create_dir_all(cfg_parent);
     }
     let toml_text = match existing_raw_to_patch {
         Some(existing_raw) => patch_vault_dir_in_toml(&existing_raw, &chosen_vault),
@@ -1090,5 +1199,15 @@ name = "深层目录"
         let raw = "vault_dir = 'C:\\Vault'\n[naming]\nid_format = \"%Y%m%d%\"\n";
         let cfg = parse_config_str(raw).expect("invalid id_format should normalize safely");
         assert_eq!(cfg.naming.id_format, "%Y%m%d%H%M%S");
+    }
+
+    #[test]
+    fn generated_commented_toml_roundtrips_linux_paths() {
+        let unix_path = Path::new("/home/alice/Documents/My Zettelkasten");
+        let rendered = render_commented_config_toml(unix_path);
+        let parsed = parse_config_str(&rendered).expect("rendered unix config must parse cleanly");
+        assert_eq!(parsed.vault_dir, "/home/alice/Documents/My Zettelkasten");
+        assert_eq!(parsed.targets.len(), 2);
+        assert_eq!(parsed.hotkey.toggle, "Ctrl+Alt+N");
     }
 }

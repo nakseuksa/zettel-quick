@@ -3,8 +3,9 @@
 fn main() {
     zettel_quick_lib::logger::init_early_logger();
 
-    // 将 Edge WebView2 运行缓存重定向到 %LOCALAPPDATA%\ZettelQuick\WebView2，
+    // Windows: 将 Edge WebView2 运行缓存重定向到 %LOCALAPPDATA%\ZettelQuick\WebView2，
     // 确保绿色便携目录仅保留干净的 zettel-quick.exe 与 config.toml
+    #[cfg(windows)]
     if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
         let webview_dir = zettel_quick_lib::config::webview_data_dir();
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_dir);
@@ -17,8 +18,9 @@ fn main() {
 
     zettel_quick_lib::log_info!(
         "BOOT",
-        "========== ZettelQuick v{} starting (pid={}, exe='{}', log='{}', args={:?}) ==========",
+        "========== ZettelQuick v{} starting (platform={}, pid={}, exe='{}', log='{}', args={:?}) ==========",
         env!("CARGO_PKG_VERSION"),
+        zettel_quick_lib::platform::session_summary(),
         std::process::id(),
         exe_path,
         zettel_quick_lib::logger::active_log_file_path().display(),

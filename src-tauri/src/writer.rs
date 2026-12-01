@@ -787,41 +787,101 @@ pub fn archive_session(
     })
 }
 
+enum ClipboardImagePayload {
+    Rgba {
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+    },
+    #[cfg(target_os = "linux")]
+    EncodedPng(Vec<u8>),
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_cli_clipboard_png() -> Option<Vec<u8>> {
+    use std::process::Command;
+
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+    let candidates: &[(&str, &[&str])] = if crate::platform::is_wayland_session() {
+        &[
+            ("wl-paste", &["--no-newline", "--type", "image/png"]),
+            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]),
+            ("wl-paste", &["--no-newline", "--type", "image/png"]),
+        ]
+    };
+
+    for (bin, args) in candidates {
+        match Command::new(bin).args(*args).output() {
+            Ok(out) if out.status.success() && out.stdout.starts_with(PNG_MAGIC) => {
+                crate::log_debug!(
+                    "CLIPBOARD",
+                    "Read PNG image from Linux clipboard via '{bin}' ({} bytes)",
+                    out.stdout.len()
+                );
+                return Some(out.stdout);
+            }
+            Ok(_) => continue,
+            Err(_) => continue,
+        }
+    }
+    None
+}
+
+fn read_clipboard_image_payload() -> Result<Option<ClipboardImagePayload>, String> {
+    let arboard_err = match arboard::Clipboard::new() {
+        Ok(mut clipboard) => match clipboard.get_image() {
+            Ok(img_data) => {
+                if img_data.width == 0 || img_data.height == 0 {
+                    crate::log_warn!(
+                        "CLIPBOARD",
+                        "Clipboard returned empty image dimensions: {}x{}",
+                        img_data.width,
+                        img_data.height
+                    );
+                    return Ok(None);
+                }
+                return Ok(Some(ClipboardImagePayload::Rgba {
+                    width: img_data.width as u32,
+                    height: img_data.height as u32,
+                    bytes: img_data.bytes.into_owned(),
+                }));
+            }
+            Err(_) => None,
+        },
+        Err(e) => Some(e.to_string()),
+    };
+
+    #[cfg(target_os = "linux")]
+    if let Some(png_bytes) = read_linux_cli_clipboard_png() {
+        return Ok(Some(ClipboardImagePayload::EncodedPng(png_bytes)));
+    }
+
+    if let Some(err) = arboard_err {
+        crate::log_error!("CLIPBOARD", "Failed opening OS clipboard: {err}");
+        return Err(format!("访问剪贴板失败: {err}"));
+    }
+
+    crate::log_debug!(
+        "CLIPBOARD",
+        "Paste image requested, but clipboard contains no bitmap"
+    );
+    Ok(None)
+}
+
 /// 检查系统剪贴板是否包含位图图像；若有则保存为 PNG 附件并返回 Obsidian 引用语法 `![[...png]]`
 pub fn paste_clipboard_image_to_vault(
     cfg: &AppConfig,
     session: &mut DraftSession,
 ) -> Result<Option<String>, String> {
     let start_ts = Instant::now();
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| {
-        crate::log_error!("CLIPBOARD", "Failed opening OS clipboard: {e}");
-        format!("访问剪贴板失败: {e}")
-    })?;
-    let Ok(img_data) = clipboard.get_image() else {
-        crate::log_debug!("CLIPBOARD", "Paste image requested, but clipboard contains no bitmap");
+    let Some(payload) = read_clipboard_image_payload()? else {
         return Ok(None);
     };
-
-    if img_data.width == 0 || img_data.height == 0 {
-        crate::log_warn!(
-            "CLIPBOARD",
-            "Clipboard returned empty image dimensions: {}x{}",
-            img_data.width,
-            img_data.height
-        );
-        return Ok(None);
-    }
-
-    let width = img_data.width as u32;
-    let height = img_data.height as u32;
-    let rgba = image::RgbaImage::from_raw(width, height, img_data.bytes.into_owned())
-        .ok_or_else(|| {
-            crate::log_error!(
-                "CLIPBOARD",
-                "Failed constructing RgbaImage from raw clipboard buffer ({width}x{height})"
-            );
-            "解析剪贴板位图缓冲区失败".to_string()
-        })?;
 
     let attach_dir = cfg.resolve_attachments_dir();
     if let Err(e) = fs::create_dir_all(&attach_dir) {
@@ -844,21 +904,49 @@ pub fn paste_clipboard_image_to_vault(
         suffix += 1;
     }
 
-    if let Err(e) = rgba.save_with_format(&dest_path, image::ImageFormat::Png) {
-        crate::log_error!(
-            "CLIPBOARD",
-            "Failed encoding/saving PNG '{}': {e}",
-            dest_path.display()
-        );
-        return Err(format!("保存截图 PNG 失败: {e}"));
-    }
+    let dim_desc = match payload {
+        ClipboardImagePayload::Rgba {
+            width,
+            height,
+            bytes,
+        } => {
+            let rgba = image::RgbaImage::from_raw(width, height, bytes).ok_or_else(|| {
+                crate::log_error!(
+                    "CLIPBOARD",
+                    "Failed constructing RgbaImage from raw clipboard buffer ({width}x{height})"
+                );
+                "解析剪贴板位图缓冲区失败".to_string()
+            })?;
+            if let Err(e) = rgba.save_with_format(&dest_path, image::ImageFormat::Png) {
+                crate::log_error!(
+                    "CLIPBOARD",
+                    "Failed encoding/saving PNG '{}': {e}",
+                    dest_path.display()
+                );
+                return Err(format!("保存截图 PNG 失败: {e}"));
+            }
+            format!("{width}x{height}")
+        }
+        #[cfg(target_os = "linux")]
+        ClipboardImagePayload::EncodedPng(png_bytes) => {
+            if let Err(e) = fs::write(&dest_path, &png_bytes) {
+                crate::log_error!(
+                    "CLIPBOARD",
+                    "Failed saving raw clipboard PNG '{}': {e}",
+                    dest_path.display()
+                );
+                return Err(format!("保存截图 PNG 失败: {e}"));
+            }
+            "raw-png".to_string()
+        }
+    };
 
     let kb = fs::metadata(&dest_path)
         .map(|m| m.len() as f64 / 1024.0)
         .unwrap_or(0.0);
     crate::log_info!(
         "CLIPBOARD",
-        "Saved pasted screenshot ({width}x{height}, {kb:.1} KB) -> '{}' ({:.2}ms)",
+        "Saved pasted screenshot ({dim_desc}, {kb:.1} KB) -> '{}' ({:.2}ms)",
         dest_path.display(),
         start_ts.elapsed().as_secs_f64() * 1000.0
     );

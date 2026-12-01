@@ -1,7 +1,7 @@
 [package]
 name = "zettel-quick"
 version = "0.1.0"
-description = "Zero-friction Zettelkasten quick capture tool for Windows"
+description = "Zero-friction Zettelkasten quick capture tool for Windows and Linux"
 authors = ["ZettelQuick"]
 edition = "2021"
 
@@ -36,6 +36,13 @@ windows-sys = { version = "0.59", features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_System_Threading",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3", features = ["wayland-data-control"] }
+ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+futures-util = "0.3"
+gdk = "0.18"
+gtk = "0.18"
 
 [profile.release]
 panic = "abort"
