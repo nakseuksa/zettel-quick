@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Vibrant amber-gold to coral-orange gradient: pops instantly on dark and light panels -->
+    <linearGradient id="bg-grad" x1="8%" y1="0%" x2="92%" y2="100%">
+      <stop offset="0%" stop-color="#FFD400"/>
+      <stop offset="46%" stop-color="#FF7300"/>
+      <stop offset="100%" stop-color="#EE2455"/>
+    </linearGradient>
+
+    <!-- Top specular glass highlight -->
+    <linearGradient id="top-sheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
+      <stop offset="42%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <!-- Subtle inner border gradient -->
+    <linearGradient id="rim-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.52"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#7A0B24" stop-opacity="0.22"/>
+    </linearGradient>
+
+    <!-- Back index card tab -->
+    <linearGradient id="back-card" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFF7DE"/>
+      <stop offset="100%" stop-color="#FFE0A3"/>
+    </linearGradient>
+
+    <!-- Front pure white Zettel index card -->
+    <linearGradient id="front-card" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#FFF7F0"/>
+    </linearGradient>
+
+    <!-- Bold crimson-orange Z glyph -->
+    <linearGradient id="z-grad" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FF5E00"/>
+      <stop offset="100%" stop-color="#D4083E"/>
+    </linearGradient>
+
+    <!-- Drop shadow under card stack -->
+    <filter id="card-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#7A101E" flood-opacity="0.34"/>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed squircle badge -->
+  <rect x="16" y="16" width="480" height="480" rx="114" ry="114" fill="url(#bg-grad)"/>
+  <rect x="16" y="16" width="480" height="480" rx="114" ry="114" fill="url(#top-sheen)"/>
+  <rect x="20" y="20" width="472" height="472" rx="110" ry="110" fill="none" stroke="url(#rim-grad)" stroke-width="8"/>
+
+  <!-- Zettelkasten slip-box index card stack -->
+  <g filter="url(#card-shadow)">
+    <!-- Back stacked card with classic Zettelkasten index tab -->
+    <path d="M 134 94
+             L 234 94
+             C 248 94, 258 101, 266 114
+             L 278 132
+             L 378 132
+             C 398 132, 412 146, 412 166
+             L 412 206
+             L 100 206
+             L 100 128
+             C 100 109, 115 94, 134 94 Z"
+          fill="url(#back-card)"/>
+
+    <!-- Main bright white index card -->
+    <rect x="88" y="148" width="336" height="270" rx="36" ry="36" fill="url(#front-card)"/>
+  </g>
+
+  <!-- Large, bold, ultra-legible geometric "Z" (crisp even at 22x22 tray size) -->
+  <path d="M 152 192
+           L 358 192
+           C 372 192, 380 208, 371 219
+           L 232 332
+           L 360 332
+           C 372 332, 382 342, 382 354
+           C 382 366, 372 376, 360 376
+           L 154 376
+           C 140 376, 132 360, 141 349
+           L 280 236
+           L 152 236
+           C 140 236, 130 226, 130 214
+           C 130 202, 140 192, 152 192 Z"
+        fill="url(#z-grad)"/>
+</svg>
