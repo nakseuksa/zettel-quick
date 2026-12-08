@@ -17,14 +17,23 @@ fi
 BIN_DIR="${HOME}/.local/bin"
 DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"
 APP_DIR="${DATA_DIR}/applications"
-ICON_32_DIR="${DATA_DIR}/icons/hicolor/32x32/apps"
-ICON_128_DIR="${DATA_DIR}/icons/hicolor/128x128/apps"
+HICOLOR_DIR="${DATA_DIR}/icons/hicolor"
+ICON_SCALABLE_DIR="${HICOLOR_DIR}/scalable/apps"
 
-mkdir -p "${BIN_DIR}" "${APP_DIR}" "${ICON_32_DIR}" "${ICON_128_DIR}"
+mkdir -p "${BIN_DIR}" "${APP_DIR}" "${ICON_SCALABLE_DIR}"
 
 install -m 755 "${BIN_SRC}" "${BIN_DIR}/zettel-quick"
-install -m 644 "${REPO_ROOT}/src-tauri/icons/32x32.png" "${ICON_32_DIR}/com.zettelquick.capture.png"
-install -m 644 "${REPO_ROOT}/src-tauri/icons/128x128.png" "${ICON_128_DIR}/com.zettelquick.capture.png"
+if [[ -f "${REPO_ROOT}/src-tauri/icons/icon.svg" ]]; then
+  install -m 644 "${REPO_ROOT}/src-tauri/icons/icon.svg" "${ICON_SCALABLE_DIR}/com.zettelquick.capture.svg"
+fi
+for size in 32 48 64 128 256 512; do
+  icon_src="${REPO_ROOT}/src-tauri/icons/${size}x${size}.png"
+  if [[ -f "${icon_src}" ]]; then
+    icon_dir="${HICOLOR_DIR}/${size}x${size}/apps"
+    mkdir -p "${icon_dir}"
+    install -m 644 "${icon_src}" "${icon_dir}/com.zettelquick.capture.png"
+  fi
+done
 
 cat > "${APP_DIR}/com.zettelquick.capture.desktop" <<EOF
 [Desktop Entry]
@@ -48,6 +57,18 @@ EOF
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t "${HICOLOR_DIR}" >/dev/null 2>&1 || true
+elif command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+  gtk4-update-icon-cache -f -t "${HICOLOR_DIR}" >/dev/null 2>&1 || true
+fi
+CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}"
+rm -f "${CACHE_DIR}/icon-cache.kcache" 2>/dev/null || true
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+  kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+  kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
 fi
 
 echo "已安装 ZettelQuick 至:"
