@@ -990,6 +990,8 @@ pub fn load_or_init_config() -> (AppConfig, bool) {
             PathBuf::from(v)
         })
         .or_else(|| {
+            #[cfg(target_os = "linux")]
+            crate::platform::ensure_portal_host_app_registered_blocking();
             rfd::FileDialog::new()
                 .set_title("请选择你的卡片盒（Obsidian）知识库根目录")
                 .pick_folder()

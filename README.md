@@ -6,7 +6,7 @@
 
 - **绿色单文件 / XDG 标准规范**：
   - **Windows**：编译产物为单个免安装 `zettel-quick.exe`，配置集中于同级 `config.toml`（修改保存自动热重载），Edge WebView2 运行缓存隔离于 `%LOCALAPPDATA%\ZettelQuick`。
-  - **Linux**：默认遵循 XDG 规范（配置位于 `~/.config/zettel-quick/config.toml`，若同级目录已有 `config.toml` 则兼容便携优先；草稿快照与日志位于 `~/.local/state/zettel-quick/`，开机自启写入 `~/.config/autostart/zettel-quick.desktop`）。
+  - **Linux**：默认遵循 XDG 规范（配置位于 `~/.config/zettel-quick/config.toml`，若同级目录已有 `config.toml` 则兼容便携优先；草稿快照与日志位于 `~/.local/state/zettel-quick/`，开机自启写入 `~/.config/autostart/com.zettelquick.capture.desktop`）。
 - **瞬时呼出与多屏跟随**：后台静默驻留系统托盘，按下全局快捷键自动弹出无边框卡片窗（Windows 支持 Win11 原生圆角阴影与置顶 Pin；Linux Wayland 支持通过 XDG Desktop Portal `GlobalShortcuts` 注册全局快捷键，并支持 `zettel-quick --toggle` 命令行切换）。
 - **纯粹输入与中文 IME 友好**：100% 纯文本编辑体验，内置光标像素级跟随的 `[[双链]]` 与 `#标签` 全库增量模糊补全（Linux 下兼容 `fcitx5` / `ibus`）。
 - **零阻塞自动命名与元数据**：打开即写，按 `Esc` 或 `Ctrl+Enter` 自动提取首行摘要拼接时间戳落盘，并同步生成 `id` / `created` / `tags` / `aliases` YAML Frontmatter。

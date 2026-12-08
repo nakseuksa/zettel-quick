@@ -2,6 +2,8 @@ use std::path::Path;
 use std::process::Command;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicIsize, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow};
 
 #[cfg(windows)]
@@ -10,7 +12,14 @@ const RUN_REG_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "ZettelQuick";
 
 #[cfg(target_os = "linux")]
-const AUTOSTART_DESKTOP_NAME: &str = "zettel-quick.desktop";
+const LINUX_APP_ID: &str = "com.zettelquick.capture";
+#[cfg(any(target_os = "linux", test))]
+const AUTOSTART_DESKTOP_NAME: &str = "com.zettelquick.capture.desktop";
+#[cfg(any(target_os = "linux", test))]
+const LEGACY_AUTOSTART_DESKTOP_NAME: &str = "zettel-quick.desktop";
+
+#[cfg(target_os = "linux")]
+static PORTAL_HOST_APP_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// 记录呼出笔记窗之前的上一个外部前台窗口句柄，以便取消置顶退至后方时无缝归还键盘焦点
 #[cfg(windows)]
@@ -525,6 +534,48 @@ pub fn convert_hotkey_to_xdg_trigger(raw: &str) -> Option<String> {
     }
 }
 
+/// 在 Linux Wayland 非沙箱环境下通过 `org.freedesktop.host.portal.Registry` 显式向
+/// `xdg-desktop-portal` 声明应用 ID（`com.zettelquick.capture`），避免开机自启或终端启动时因
+/// systemd cgroup 无法匹配 `.desktop` 文件而导致 `GlobalShortcuts.CreateSession` 报
+/// `org.freedesktop.portal.Error.NotAllowed: An app id is required`。
+///
+/// 注意：必须在同一条 D-Bus 连接发起任何其它 portal 调用之前执行，且每个进程最多调用一次。
+#[cfg(target_os = "linux")]
+pub async fn ensure_portal_host_app_registered() {
+    if !is_wayland_session() {
+        return;
+    }
+    if PORTAL_HOST_APP_REGISTERED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(app_id) = ashpd::AppID::try_from(LINUX_APP_ID) else {
+        return;
+    };
+    match ashpd::register_host_app(app_id).await {
+        Ok(()) => {
+            crate::log_info!(
+                "HOTKEY",
+                "Registered host app ID '{LINUX_APP_ID}' with XDG portal Registry"
+            );
+        }
+        Err(e) => {
+            crate::log_debug!(
+                "HOTKEY",
+                "XDG portal host Registry registration for '{LINUX_APP_ID}' skipped/failed ({e}); continuing with cgroup app_id resolution"
+            );
+        }
+    }
+}
+
+/// 在首次引导调用 `rfd` 目录选择框前同步注册 host app ID（`rfd` 与本程序共享同一条 `ashpd` D-Bus 连接）
+#[cfg(target_os = "linux")]
+pub fn ensure_portal_host_app_registered_blocking() {
+    if !is_wayland_session() || PORTAL_HOST_APP_REGISTERED.load(Ordering::Acquire) {
+        return;
+    }
+    tauri::async_runtime::block_on(ensure_portal_host_app_registered());
+}
+
 /// 在 Linux Wayland 会话中通过 XDG Desktop Portal (`org.freedesktop.portal.GlobalShortcuts`)
 /// 注册全局快捷键并持续监听激活事件（支持 KDE Plasma 6 / Hyprland / GNOME 48+）
 #[cfg(target_os = "linux")]
@@ -537,6 +588,8 @@ pub fn start_wayland_global_shortcut_portal(
     use futures_util::StreamExt;
 
     tauri::async_runtime::spawn(async move {
+        ensure_portal_host_app_registered().await;
+
         let proxy = match GlobalShortcuts::new().await {
             Ok(p) => p,
             Err(e) => {
@@ -633,8 +686,129 @@ fn build_autostart_command() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_autostart_desktop_path() -> Option<std::path::PathBuf> {
-    crate::config::xdg_config_home().map(|dir| dir.join("autostart").join(AUTOSTART_DESKTOP_NAME))
+fn linux_autostart_dir() -> Option<std::path::PathBuf> {
+    crate::config::xdg_config_home().map(|dir| dir.join("autostart"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_autostart_enabled_in_dir(autostart_dir: &Path) -> bool {
+    let primary = autostart_dir.join(AUTOSTART_DESKTOP_NAME);
+    if let Ok(content) = std::fs::read_to_string(&primary) {
+        return is_autostart_desktop_active(&content);
+    }
+    let legacy = autostart_dir.join(LEGACY_AUTOSTART_DESKTOP_NAME);
+    if let Ok(content) = std::fs::read_to_string(&legacy) {
+        return is_autostart_desktop_active(&content);
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn set_autostart_enabled_in_dir(
+    autostart_dir: &Path,
+    exe: Option<&Path>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let primary = autostart_dir.join(AUTOSTART_DESKTOP_NAME);
+    let legacy = autostart_dir.join(LEGACY_AUTOSTART_DESKTOP_NAME);
+
+    if enabled {
+        let exe_path = exe.ok_or_else(|| "无法获取当前可执行文件路径".to_string())?;
+        std::fs::create_dir_all(autostart_dir)
+            .map_err(|e| format!("创建 autostart 目录失败: {e}"))?;
+        let desktop_text = render_linux_autostart_desktop(exe_path);
+        std::fs::write(&primary, desktop_text).map_err(|e| {
+            crate::log_error!(
+                "PLATFORM",
+                "Failed writing Linux autostart entry '{}': {e}",
+                primary.display()
+            );
+            format!("写入开机自启配置失败: {e}")
+        })?;
+        if legacy.exists() {
+            let _ = std::fs::remove_file(&legacy);
+        }
+        crate::log_info!(
+            "PLATFORM",
+            "Autostart enabled via XDG desktop entry -> '{}' (exe='{}')",
+            primary.display(),
+            exe_path.display()
+        );
+        Ok(true)
+    } else {
+        for path in [&primary, &legacy] {
+            if path.exists() {
+                if let Err(e) = std::fs::remove_file(path) {
+                    crate::log_error!(
+                        "PLATFORM",
+                        "Failed removing Linux autostart entry '{}': {e}",
+                        path.display()
+                    );
+                    return Err(format!("移除开机自启配置失败: {e}"));
+                }
+            }
+        }
+        crate::log_info!(
+            "PLATFORM",
+            "Autostart disabled (removed '{}')",
+            primary.display()
+        );
+        Ok(false)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn heal_autostart_in_dir(autostart_dir: &Path, current_exe: Option<&Path>) {
+    let primary = autostart_dir.join(AUTOSTART_DESKTOP_NAME);
+    let legacy = autostart_dir.join(LEGACY_AUTOSTART_DESKTOP_NAME);
+
+    if let Ok(content) = std::fs::read_to_string(&primary) {
+        if legacy.exists() {
+            if std::fs::remove_file(&legacy).is_ok() {
+                crate::log_info!(
+                    "PLATFORM",
+                    "Removed duplicate legacy Linux autostart entry '{}'",
+                    legacy.display()
+                );
+            }
+        }
+        if !is_autostart_desktop_active(&content) {
+            return;
+        }
+        if let Some(old_exe) = extract_desktop_exec_binary(&content) {
+            if !Path::new(&old_exe).exists() {
+                crate::log_info!(
+                    "PLATFORM",
+                    "Healing stale Linux autostart binary path '{old_exe}' -> current exe"
+                );
+                let _ = set_autostart_enabled_in_dir(autostart_dir, current_exe, true);
+            }
+        }
+        return;
+    }
+
+    let Ok(legacy_content) = std::fs::read_to_string(&legacy) else {
+        return;
+    };
+    if !is_autostart_desktop_active(&legacy_content) {
+        return;
+    }
+
+    // 平滑迁移旧版 `zettel-quick.desktop` -> `com.zettelquick.capture.desktop`，
+    // 使 systemd-xdg-autostart-generator 生成匹配的 `app-com.zettelquick.capture@autostart.service`；
+    // 若旧自启项指向的可执行文件仍然存在，则优先保留其路径，避免开发目录副本覆盖正式安装路径。
+    let legacy_exe = extract_desktop_exec_binary(&legacy_content)
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.exists());
+    let target_exe = legacy_exe.as_deref().or(current_exe);
+    if set_autostart_enabled_in_dir(autostart_dir, target_exe, true).is_ok() {
+        crate::log_info!(
+            "PLATFORM",
+            "Migrated legacy Linux autostart entry '{}' -> '{}'",
+            legacy.display(),
+            primary.display()
+        );
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -740,13 +914,10 @@ pub fn is_autostart_enabled() -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn is_autostart_enabled() -> bool {
-    let Some(path) = linux_autostart_desktop_path() else {
+    let Some(dir) = linux_autostart_dir() else {
         return false;
     };
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    is_autostart_desktop_active(&content)
+    is_autostart_enabled_in_dir(&dir)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -783,50 +954,17 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
 
 #[cfg(target_os = "linux")]
 pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
-    let path = linux_autostart_desktop_path()
+    let dir = linux_autostart_dir()
         .ok_or_else(|| "无法定位 XDG autostart 配置目录".to_string())?;
-
-    if enabled {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("无法获取当前可执行文件路径: {e}"))?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建 autostart 目录失败: {e}"))?;
-        }
-        let desktop_text = render_linux_autostart_desktop(&exe);
-        std::fs::write(&path, desktop_text).map_err(|e| {
-            crate::log_error!(
-                "PLATFORM",
-                "Failed writing Linux autostart entry '{}': {e}",
-                path.display()
-            );
-            format!("写入开机自启配置失败: {e}")
-        })?;
-        crate::log_info!(
-            "PLATFORM",
-            "Autostart enabled via XDG desktop entry -> '{}' (exe='{}')",
-            path.display(),
-            exe.display()
-        );
-        Ok(true)
+    let exe = if enabled {
+        Some(
+            std::env::current_exe()
+                .map_err(|e| format!("无法获取当前可执行文件路径: {e}"))?,
+        )
     } else {
-        if path.exists() {
-            if let Err(e) = std::fs::remove_file(&path) {
-                crate::log_error!(
-                    "PLATFORM",
-                    "Failed removing Linux autostart entry '{}': {e}",
-                    path.display()
-                );
-                return Err(format!("移除开机自启配置失败: {e}"));
-            }
-        }
-        crate::log_info!(
-            "PLATFORM",
-            "Autostart disabled (removed '{}')",
-            path.display()
-        );
-        Ok(false)
-    }
+        None
+    };
+    set_autostart_enabled_in_dir(&dir, exe.as_deref(), enabled)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -864,24 +1002,11 @@ pub fn heal_autostart_path_if_enabled() {
 
 #[cfg(target_os = "linux")]
 pub fn heal_autostart_path_if_enabled() {
-    let Some(path) = linux_autostart_desktop_path() else {
+    let Some(dir) = linux_autostart_dir() else {
         return;
     };
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    if !is_autostart_desktop_active(&content) {
-        return;
-    }
-    if let Some(old_exe) = extract_desktop_exec_binary(&content) {
-        if !Path::new(&old_exe).exists() {
-            crate::log_info!(
-                "PLATFORM",
-                "Healing stale Linux autostart binary path '{old_exe}' -> current exe"
-            );
-            let _ = set_autostart_enabled(true);
-        }
-    }
+    let current_exe = std::env::current_exe().ok();
+    heal_autostart_in_dir(&dir, current_exe.as_deref());
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -1047,5 +1172,66 @@ mod tests {
         assert!(!is_autostart_desktop_active(
             "[Desktop Entry]\nX-GNOME-Autostart-enabled=false\n"
         ));
+    }
+
+    #[test]
+    fn linux_autostart_migrates_legacy_desktop_and_cleans_up() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zettel_autostart_migrate_test_{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let autostart_dir = tmp_dir.join("autostart");
+        std::fs::create_dir_all(&autostart_dir).unwrap();
+
+        let existing_installed_exe = tmp_dir.join("installed-zettel-quick");
+        std::fs::write(&existing_installed_exe, b"bin").unwrap();
+        let dev_exe = tmp_dir.join("dev-zettel-quick");
+        std::fs::write(&dev_exe, b"dev").unwrap();
+
+        // 1. 旧版 zettel-quick.desktop 指向仍存在的安装路径：迁移到 com.zettelquick.capture.desktop 并保留原路径
+        let legacy_path = autostart_dir.join(LEGACY_AUTOSTART_DESKTOP_NAME);
+        let primary_path = autostart_dir.join(AUTOSTART_DESKTOP_NAME);
+        std::fs::write(&legacy_path, render_linux_autostart_desktop(&existing_installed_exe))
+            .unwrap();
+        assert!(is_autostart_enabled_in_dir(&autostart_dir));
+
+        heal_autostart_in_dir(&autostart_dir, Some(&dev_exe));
+        assert!(primary_path.exists());
+        assert!(!legacy_path.exists());
+        let migrated = std::fs::read_to_string(&primary_path).unwrap();
+        assert_eq!(
+            extract_desktop_exec_binary(&migrated).as_deref(),
+            Some(existing_installed_exe.to_string_lossy().as_ref())
+        );
+
+        // 2. 若安装路径失效，heal 自动修复为当前可执行文件路径
+        std::fs::remove_file(&existing_installed_exe).unwrap();
+        heal_autostart_in_dir(&autostart_dir, Some(&dev_exe));
+        let healed = std::fs::read_to_string(&primary_path).unwrap();
+        assert_eq!(
+            extract_desktop_exec_binary(&healed).as_deref(),
+            Some(dev_exe.to_string_lossy().as_ref())
+        );
+
+        // 3. 关闭自启应同时清理新旧文件
+        std::fs::write(&legacy_path, render_linux_autostart_desktop(&dev_exe)).unwrap();
+        assert!(!set_autostart_enabled_in_dir(&autostart_dir, None, false).unwrap());
+        assert!(!primary_path.exists());
+        assert!(!legacy_path.exists());
+        assert!(!is_autostart_enabled_in_dir(&autostart_dir));
+
+        // 4. 被显式禁用的旧版自启项不会被误重新启用
+        std::fs::write(
+            &legacy_path,
+            "[Desktop Entry]\nHidden=true\nExec=/usr/bin/zettel-quick --autostart\n",
+        )
+        .unwrap();
+        assert!(!is_autostart_enabled_in_dir(&autostart_dir));
+        heal_autostart_in_dir(&autostart_dir, Some(&dev_exe));
+        assert!(!primary_path.exists());
+        assert!(!is_autostart_enabled_in_dir(&autostart_dir));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
